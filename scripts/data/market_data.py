@@ -14,6 +14,7 @@
 import abc
 import json
 import os
+import struct
 import time
 from pathlib import Path
 from typing import Optional, Tuple
@@ -297,6 +298,89 @@ class MiaoxiangSource(DataSource):
             return None
 
         return pd.DataFrame(rows)
+
+
+# ===================== 通达信本地 .day 数据源（网络 K 线失效时兜底） =====================
+
+class TdxLocalSource(DataSource):
+    """读本地通达信 vipdoc/*/lday/*.day 文件。
+
+    背景（2026-10-07）：pytdx/mootdx 的 K 线接口在本机全线失效
+    （get_security_bars 返回 None，xdxr/list/finance 却正常），
+    导致 market_data_service.fetch_stock_bars 对每只股票都回退到妙想
+    HTTP API，5000+ 只串行请求直接把 data_update 卡死
+    （10/6、10/7、9/30 三次运行全部停在 RUNNING）。
+    本地 vipdoc 的 .day 文件由通达信客户端每日更新，读取近乎瞬时，
+    故作为网络 TDX 与妙想之间的兜底层。
+
+    .day 记录格式: <IIIIIfII —— 日期, 开, 高, 低, 收（分）, 金额（元）, 量（股）, 保留
+    """
+
+    _RECORD = struct.Struct("<IIIIIfII")
+    _WINDOW_MAX = 4096
+
+    def __init__(self, tdx_dir: str | Path | None = None, window: int = 200):
+        self._dir = Path(tdx_dir or os.environ.get("TDX_DIR", "C:/Program Files/new_tdx"))
+        self._window = max(1, min(window, self._WINDOW_MAX))
+
+    @property
+    def display_name(self) -> str:
+        return "tdx-local"
+
+    @property
+    def available(self) -> bool:
+        """vipdoc 目录是否存在（不存在则本机没装通达信，调用方应跳过本层）。"""
+        return (self._dir / "vipdoc" / "sh" / "lday").is_dir() or (self._dir / "vipdoc" / "sz" / "lday").is_dir()
+
+    def _day_path(self, code: str) -> Path | None:
+        """按代码前缀定位 .day 文件。
+
+        个股：6/9 开头→沪市，其余→深市。
+        指数（IDX: 前缀）：000/880 等开头→沪市，399 开头→深市。
+        """
+        plain = code[4:] if code.startswith("IDX:") else code
+        if code.startswith("IDX:"):
+            market = "sz" if plain.startswith("399") else "sh"
+        else:
+            market = "sh" if plain[:1] in {"6", "9"} else "sz"
+        path = self._dir / "vipdoc" / market / "lday" / f"{market}{plain}.day"
+        return path if path.exists() else None
+
+    def fetch_bars(self, code: str, name: str, window: int | None = None) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+        path = self._day_path(code)
+        if path is None:
+            return None, f"本地无 {code} 的 .day 文件"
+
+        size = path.stat().st_size
+        if size < self._RECORD.size:
+            return None, f"{code} 的 .day 文件为空"
+
+        wanted = window or self._window
+        count = min(size // self._RECORD.size, max(1, min(wanted, self._WINDOW_MAX)))
+        try:
+            with path.open("rb") as handle:
+                handle.seek(size - count * self._RECORD.size)
+                blob = handle.read(count * self._RECORD.size)
+        except OSError as exc:
+            return None, f"{code} 的 .day 读取失败: {exc}"
+
+        rows = []
+        for offset in range(0, len(blob), self._RECORD.size):
+            date, opn, high, low, close, amount, volume, _ = self._RECORD.unpack_from(blob, offset)
+            if volume <= 0:                     # 停牌占位行
+                continue
+            text = str(date)
+            rows.append({
+                "date": f"{text[:4]}-{text[4:6]}-{text[6:]}",
+                "open": opn / 100.0,
+                "high": high / 100.0,
+                "low": low / 100.0,
+                "close": close / 100.0,
+                "volume": volume / 100.0,       # 股 → 手（与 pytdx 口径一致）
+                "amount": float(amount) if amount else None,
+            })
+
+        return (pd.DataFrame(rows), None) if rows else (None, f"{code} 无有效交易日")
 
 
 # ===================== 通达信数据源（mootdx，主） =====================

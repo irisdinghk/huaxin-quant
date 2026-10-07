@@ -19,7 +19,7 @@ from scripts.data.corporate_actions import (
     verification_status,
 )
 from scripts.data.tdx_block_data import TDXBlockSource
-from scripts.data.market_data import MiaoxiangSource, normalize_tdx_decoded_zeros
+from scripts.data.market_data import MiaoxiangSource, TdxLocalSource, normalize_tdx_decoded_zeros
 from scripts.shared import expected_trade_date, normalize_date_arg
 
 
@@ -46,6 +46,8 @@ class MarketDataService:
     def __init__(self, config: dict):
         self.config = config
         self.data_config = config["data"]
+        self._local = None       # 惰性初始化的本地 .day 数据源（False 表示本机不可用）
+        self._network_tdx = None  # 网络 TDX 熔断状态（None=未探测 / False=本次熔断）
 
     def refresh_security_master(self, conn: sqlite3.Connection, source: TDXBlockSource, as_of: str) -> list[str]:
         now = datetime.now().isoformat(timespec="seconds")
@@ -90,19 +92,56 @@ class MarketDataService:
         ]
 
     def fetch_stock_bars(self, source: TDXBlockSource, fallback: MiaoxiangSource, code: str, name: str, lookback: int, as_of: str) -> list[tuple]:
-        primary_error = ""
-        try:
-            bars = self.normalized_bars(source.fetch_stock_bars(code, lookback), code, as_of)
-            if bars and bars[-1][1] == as_of:
-                return bars
-            primary_error = "通达信未覆盖目标交易日"
-        except Exception as exc:
-            primary_error = str(exc)
+        # 本机装了通达信且 .day 已覆盖目标日 → 直接读本地，完全绕开网络。
+        # 2026-10-07 起：本机 pytdx/mootdx 的 K 线接口失效，TDXBlockSource._client()
+        # 在失败时不会缓存，导致每只股票都要重跑约 90s 的服务器探测
+        # （5 台 TCP 探测 ≈25s + pytdx 回退循环），5000 只股票等同于永久卡死。
+        local = self._local_source()
+        if local is not None:
+            frame, local_error = local.fetch_bars(code, name, window=lookback)
+            if frame is not None:
+                bars = self.normalized_bars(frame, code, as_of, source="tdx_local")
+                if bars and bars[-1][1] == as_of:
+                    return bars
+
+        primary_error = local_error if local is not None else "本机未安装通达信（无本地 .day）"
+        if self._network_tdx_available(source):
+            try:
+                bars = self.normalized_bars(source.fetch_stock_bars(code, lookback), code, as_of)
+                if bars and bars[-1][1] == as_of:
+                    return bars
+                primary_error = "通达信未覆盖目标交易日"
+            except Exception as exc:
+                primary_error = str(exc)
+        else:
+            primary_error = f"{primary_error}; 网络TDX 已熔断（目标日不可用）"
+
         frame, error = fallback.fetch_bars(code, name)
         bars = self.normalized_bars(frame, code, as_of, source="miaoxiang") if frame is not None else []
         if not bars or bars[-1][1] != as_of:
             raise RuntimeError(f"TDX: {primary_error}; 妙想: {error or '未覆盖目标交易日'}")
         return bars
+
+    def _local_source(self):
+        """惰性构造本地 .day 数据源；本机没装通达信则返回 None（跳过该层）。"""
+        if self._local is None:
+            candidate = TdxLocalSource()
+            self._local = candidate if candidate.available else False
+        return self._local or None
+
+    def _network_tdx_available(self, source: TDXBlockSource) -> bool:
+        """网络 TDX 是否可用 —— 每次 ensure_ready 只探测一次并缓存结果。
+
+        探测成功则放行（后续 fetch 复用同一个已缓存的 client）；失败则熔断，
+        本次运行内不再尝试，直接落到本地/妙想。探测失败的网络代价只付一次。
+        """
+        if self._network_tdx is None:
+            try:
+                source._client()
+                self._network_tdx = True
+            except Exception:
+                self._network_tdx = False
+        return self._network_tdx
 
     @staticmethod
     def save_bars(conn: sqlite3.Connection, bars: list[tuple]) -> None:
@@ -327,7 +366,15 @@ class MarketDataService:
     def ingest_benchmarks(self, conn: sqlite3.Connection, source: TDXBlockSource, as_of: str, lookback: int) -> None:
         for code in self.config["benchmarks"].values():
             request_lookback = max(lookback, self.data_config["minimum_history_days"] + 10)
-            bars = self.normalized_bars(source.fetch_index_bars(code, request_lookback), f"IDX:{code}", as_of)
+            frame = None
+            # 与 fetch_stock_bars 同理：网络 K 线接口失效时指数也要走本地，
+            # 否则 _client() 每只指数重跑一次服务器探测。
+            local = self._local_source()
+            if local is not None:
+                frame, _ = local.fetch_bars(f"IDX:{code}", code, window=request_lookback)
+            if frame is None and self._network_tdx_available(source):
+                frame = source.fetch_index_bars(code, request_lookback)
+            bars = self.normalized_bars(frame, f"IDX:{code}", as_of)
             if len(bars) < self.data_config["minimum_history_days"]:
                 raise RuntimeError(f"宽基指数 {code} 有效日线不足 {len(bars)}")
             self.save_bars(conn, bars)
