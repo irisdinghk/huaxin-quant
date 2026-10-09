@@ -6,6 +6,7 @@ strategy rules remain in process_pool.py and strategies/01-pool.json.
 """
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -144,7 +145,11 @@ class XuanguSource:
         self.cache.cache_dir.mkdir(parents=True, exist_ok=True)
         sys.stdout.flush()
         before = {p.resolve() for p in self.cache.cache_dir.glob("*_raw.json")}
-        completed = subprocess.run(cmd, cwd=str(self.xuangu_script.parent), text=True)
+        # mx_xuangu.py 用 UTF-8 打印（含 emoji）。Windows 下管道默认走 GBK，
+        # 子进程 print 会直接 UnicodeEncodeError 退出 —— v1.27 新查询词命中
+        # 「✅ CSV: ...」那行后必现。用 PYTHONIOENCODING 强制子进程 UTF-8。
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        completed = subprocess.run(cmd, cwd=str(self.xuangu_script.parent), env=env)
         if completed.returncode != 0:
             raise RuntimeError(f"mx-xuangu 调用失败: returncode={completed.returncode}")
 

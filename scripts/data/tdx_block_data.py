@@ -78,8 +78,11 @@ class TDXBlockSource:
         for ip, port in servers:
             try:
                 quotes = Quotes.factory(market="std", server=(ip, port), timeout=self.timeout)
-                probe = quotes.index(symbol="000001", frequency=9, offset=1)
-                if probe is not None and not probe.empty:
+                # 探针用块文件接口而非 index()：2026-10-08 实测本机 index() 恒返回空
+                # （K 线接口失效），但 get_block_info_meta 正常。用 index() 当探针会把
+                # 可用服务器全判为宕机，白等 5 台超时后回退。
+                probe = quotes.client.get_block_info_meta("block_zs.dat")
+                if probe and probe.get("size"):
                     self._quotes = quotes
                     return quotes
             except Exception as exc:
