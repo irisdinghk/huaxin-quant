@@ -408,6 +408,37 @@ class TdxPytdxClient:
         records = self._api.get_xdxr_info(market, target)
         return pd.DataFrame(records or [])
 
+    @staticmethod
+    def _market_of(target: str) -> int:
+        """pytdx 市场号：1=沪市，0=深市。IDX: 前缀按指数规则判定。"""
+        plain = target[4:] if target.startswith("IDX:") else target
+        if target.startswith("IDX:"):
+            return 1 if plain.startswith("000") else 0
+        return 1 if plain[:1] in {"6", "9"} else 0
+
+    def bars(self, symbol=None, frequency=9, offset=200, **kwargs):
+        """日线，返回 mootdx 风格的 DataFrame(datetime/open/high/low/close/vol/amount)。
+
+        fetch_bars 与 _client() 探测都走这里，缺了它网络日线路径会整体失效。
+        """
+        target = str(symbol or kwargs.get("code"))
+        market = self._market_of(target)
+        records = self._api.get_security_bars(frequency, market, target, 0, offset)
+        if not records:
+            return pd.DataFrame()
+        frame = pd.DataFrame(records)
+        frame = frame.rename(columns={"vol": "vol", "amount": "amount"})
+        return frame
+
+    def index(self, symbol=None, frequency=9, offset=200, **kwargs):
+        """指数日线，语义同 bars()。"""
+        target = str(symbol or kwargs.get("code"))
+        market = 1 if target.startswith(("000", "880", "999")) else 0
+        records = self._api.get_index_bars(frequency, market, target, 0, offset)
+        if not records:
+            return pd.DataFrame()
+        return pd.DataFrame(records)
+
 
 class TDXSource(DataSource):
     """通达信数据源，基于 mootdx 库连接公共行情服务器。
