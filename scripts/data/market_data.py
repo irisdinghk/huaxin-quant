@@ -2,7 +2,7 @@
 数据源抽象层 — 日线数据获取的统一入口
 
 当前实现:
-  - TDXSource: 通达信 mootdx（主数据源）
+  - TDXSource: 通达信新版握手 / 原 mootdx 兼容（主数据源）
   - MiaoxiangSource: 东方财富妙想 API（备用数据源）
 
 设计原则:
@@ -441,16 +441,15 @@ class TdxPytdxClient:
 
 
 class TDXSource(DataSource):
-    """通达信数据源，基于 mootdx 库连接公共行情服务器。
+    """通达信日线入口，共享新版握手优先、原客户端兼容的选择器。
 
     作为日线主数据源，免费、无额度限制。
-    每次初始化时用 sync=False 轻量探测（与 CLI 行为一致），
-    取延迟最低的服务器直连。不同于 factory(bestip=True)，
-    后者用 sync=True 探测后立即建连，会被服务器限流。
-    依赖: pip install 'mootdx[all]'
+    数据仍通过现有 mootdx 方法标准化；不改变价格、量额或复权口径。
 
-    注意：_get_client() 优先返回 pytdx 适配器，仅当 pytdx 不可用时
-    回退 mootdx（见 _get_client 注释）。
+    连接走 scripts.data.tdx_client.connect_tdx：新版握手优先、原 mootdx 协议兜底，
+    并做日线能力验活（2026-10-26 同步上游）。验活全挂时回退本地 pytdx 适配器
+    （本机 2026-10 起 K 线接口失效期间的绕行方案），见 _get_client 注释。
+    依赖: pip install 'mootdx[all]'
     """
 
     display_name = "tdx"
@@ -484,22 +483,27 @@ class TDXSource(DataSource):
     def _get_client(self):
         """获取或创建行情客户端。
 
-        优先级（2026-09-16 调整）：
-        1. **pytdx 适配器** — 直连 TDX 服务器，已验证稳定可靠。
-           mootdx 的 bars() 坏了之后，这是唯一能拿到 xdxr 的路径。
-        2. mootdx — 仅当 pytdx 不可用时回退（保留原逻辑以备上游修复）。
-
-        pytdx 是同步阻塞库，用锁串行化访问。
+        优先级（2026-10-26 同步上游后）：
+        1. **connect_tdx("stock")** — 新版握手优先、mootdx 原协议兜底，
+           日线能力验活通过才返回（上游 v1.28 之后的数据层）。
+        2. **pytdx 适配器** — 仅在 connect_tdx 抛异常时兜底。本机 2026-10 起
+           mootdx 的 bars() 失效，这是当时唯一能拿到 xdxr/日线的路径，
+           保留以防上游握手在本机网络下全挂。
         """
         if self._client is not None:
             return self._client
 
-        client = self._build_pytdx_client()
-        if client is not None:
-            self._client = client
-            return client
+        from scripts.data.tdx_client import connect_tdx
 
-        return self._build_mootdx_client()
+        try:
+            self._client = connect_tdx("stock")
+            return self._client
+        except Exception:
+            client = self._build_pytdx_client()
+            if client is not None:
+                self._client = client
+                return client
+            raise
 
     def _build_pytdx_client(self):
         """用 pytdx 建连，成功返回适配器，失败返回 None。"""
@@ -532,58 +536,26 @@ class TDXSource(DataSource):
                 continue
         return None
 
-    def _build_mootdx_client(self):
-        """回退路径：原 mootdx 逻辑（服务器探测 → 逐个试连）。"""
-        from mootdx.server import server as probe_servers
-        from mootdx.quotes import Quotes
-
-        candidates = []  # [(ip, port), ...]
-
-        # 尝试实时探测
-        try:
-            results = probe_servers(index='HQ', limit=5, sync=False)
-            if results:
-                self._save_cached_servers(results)
-                candidates = results[:5]
-        except Exception:
-            pass
-
-        # 探测失败，回退到缓存
-        if not candidates:
-            candidates = self._load_cached_servers()
-
-        if not candidates:
-            raise RuntimeError("通达信服务器探测失败且无缓存可用")
-
-        # 逐个尝试，取第一个成功的
-        errors = []
-        for ip, port in candidates:
-            try:
-                client = Quotes.factory(market='std', server=(ip, port), timeout=10)
-                raw = client.bars(symbol='000001', frequency=9, offset=1)
-                if raw is not None and not raw.empty:
-                    self._client = client
-                    return client
-            except Exception as exc:
-                errors.append(f"{ip}:{port} {exc}")
-                continue
-
-        raise RuntimeError(f"通达信连接失败: {'; '.join(errors[:3])}")
-
     def fetch_bars(self, code: str, name: str) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
         """通过 mootdx 获取日线数据。
 
         mootdx 自动根据 code 前缀识别沪深市场（6→SH, 0/2/3→SZ）。
         """
         try:
-            client = self._get_client()
+            self._get_client()
         except ImportError:
             return None, "mootdx 未安装，运行: pip install 'mootdx[all]'"
         except Exception as exc:
             return None, f"TDX 服务器探测失败: {exc}"
 
+        from scripts.data.tdx_client import request_tdx
+
         try:
-            raw = client.bars(symbol=code, frequency=9, offset=200)
+            raw = request_tdx(
+                self._get_client,
+                lambda: setattr(self, "_client", None),
+                lambda quotes: quotes.bars(symbol=code, frequency=9, offset=200),
+            )
         except Exception as exc:
             self._client = None
             self._server = None

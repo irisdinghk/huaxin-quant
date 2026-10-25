@@ -54,6 +54,8 @@ python3 scripts/daily.py --force-refresh &        # 将强制刷新参数传给 
 
 日常市场发布必须启用市场 LLM 解读；`market_regime_<YYMMDD>.json` 中 `llm.status=success`、解读正文非空，且页面 `analysis_source=llm` 后才算完成。市场 LLM 首次失败时允许自动重跑市场发布，但必须复用已经生成的“今日盘面主线”，不得重复检索或改写主线结论。`--no-llm` 只用于显式历史回放和开发调试，不能进入每日完整工作流。
 
+市场主线v8聚焦当日领涨方向：二级行业与概念分别筛选，代表股只按当日强度与量能排序；归纳失败时各类别独立保留行情候选。下方板块榜仍以20日相对强度为主，历史包保留发布时口径。具体规则见`instructions/market-regime.md`。
+
 总控对数据更新、完整资金观测、回测/VCP/信号发布、AI 研读包和受管自选同步使用有限重试，默认最多两次调用；其中回测和自选同步有状态写入，不能统称为只读发布。市场发布有独立的保留主线重试。Pool、Quant、Bloom、Signal Plan 不由总控盲目重复执行；其阻断失败会中止流程，Bloom/Plan 的解释降级例外见异常处理。任何关键阶段失败、市场 LLM 未成功或同日产物核验不完整时，总进度不得标记为 `done`。
 
 Pool 的扩展通道读取策略库中严格早于当日的候选跟踪状态，将仍处于有效结构或20日重建观察期的股票并入当日 CSV。Bloom 保存当日状态后把候选跟踪快照从 `PENDING` 更新为 `FINAL`，供下一交易日使用；因此完整工作流结束时不允许遗留当日 `PENDING` 行。
@@ -105,6 +107,8 @@ python3 scripts/sync_zixuan.py --date 260709 --yes
 ```
 
 各模块也可独立运行，详见 `instructions/` 目录下各指令卡。
+
+只更新已发布同日买点仓位提示时，可调用 `.venv/bin/python scripts/dashboard_signals.py --date YYMMDD --refresh-position`，原包自动备份到 `.tmp/position_guidance_refresh/`。该命令保留信号事实与资金旁路，不重算工作流，也不替代每日信号资金补查。
 
 调试示例不是补齐今日流程的替代命令集；直接运行 `dashboard_signals.py` 未带 `--fetch-capital` 不满足正式日流程门禁。`sync_zixuan.py --yes` 会实际修改外部受管自选，文档审查不执行此命令。
 
