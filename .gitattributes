@@ -1,0 +1,2 @@
+# Git Bash entry must remain LF on Windows checkouts.
+scripts/auto_run_daily.sh text eol=lf

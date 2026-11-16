@@ -19,16 +19,31 @@ from typing import Iterable, Mapping, Sequence
 try:
     import fcntl
 except ModuleNotFoundError:
-    # Windows fallback — no-op locking (mirrors scripts/progress_utils.py)
+    import msvcrt
+
     class _FcntlShim:
-        LOCK_SH = 0
-        LOCK_EX = 0
-        LOCK_UN = 0
-        LOCK_NB = 0
+        LOCK_SH = 1
+        LOCK_EX = 2
+        LOCK_UN = 8
+        LOCK_NB = 4
 
         @staticmethod
         def flock(fd, op):
-            pass
+            position = os.lseek(fd, 0, os.SEEK_CUR)
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                if op & _FcntlShim.LOCK_UN:
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    mode = msvcrt.LK_NBLCK if op & _FcntlShim.LOCK_NB else msvcrt.LK_LOCK
+                    try:
+                        msvcrt.locking(fd, mode, 1)
+                    except OSError as exc:
+                        if exc.errno not in (13, 36):
+                            raise
+                        raise BlockingIOError(str(exc)) from exc
+            finally:
+                os.lseek(fd, position, os.SEEK_SET)
 
     fcntl = _FcntlShim()
 
@@ -57,8 +72,12 @@ class FileLock(AbstractContextManager):
         try:
             fcntl.flock(handle.fileno(), operation)
         except BlockingIOError as exc:
-            handle.seek(0)
-            owner = handle.read().strip() or "owner metadata unavailable"
+            # Windows may deny reading the byte held by the lock owner.
+            try:
+                handle.seek(0)
+                owner = handle.read().strip() or "owner metadata unavailable"
+            except OSError:
+                owner = "owner metadata locked by another process"
             handle.close()
             raise LockBusyError(f"lock already held: {self.path} ({owner})") from exc
         metadata = {

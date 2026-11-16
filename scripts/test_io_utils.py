@@ -25,7 +25,6 @@ class IoUtilsTest(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"status": "done"})
             self.assertFalse(list(path.parent.glob(f".{path.name}.*.tmp")))
 
-    @unittest.skipUnless(os.name == "posix", "fcntl advisory locks are a no-op on Windows")
     def test_nonblocking_lock_rejects_second_process(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "test.lock")
