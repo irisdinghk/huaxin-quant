@@ -5,7 +5,7 @@
 - **核心目标**: 在模型一基本面候选池中，寻找 VCP 蓄力结构和可交易触发，输出可复现、可回测、可供模型三/四复用的结构化量价结果。
 - **核心哲学**: 基本面先过滤烂公司，模型二只判断资金行为和价格位置。脚本负责确定性计算，LLM 只做可选解释，不参与结构阶段或交易触发判定。
 - **输入**: `pool/pool_<YYMMDD>.csv`，或命令行指定 `--code/--codes`
-- **输出**: 策略数据库中的 Quant 全量快照，以及由该快照发布的 `quant/quant_<YYMMDD>.csv` + `cache/quant_runs/quant_<YYMMDD>.json`
+- **输出**: 全量运行提交 Quant 快照到策略数据库，JSON 和 CSV 按需导出。单股、多股与测试默认保留各自的 JSON。
 - **配套脚本**: `scripts/quant_filter.py`
 - **策略配置**: `strategies/02-quant.json`
 
@@ -23,7 +23,7 @@
 → 计算技术指标
 → 确定性识别 VCP 结构阶段、交易触发和结构风险事实
 → 计算 structure_score 与 structure_risk_score
-→ 输出 CSV + JSON
+→ 全量模式提交策略库，单股、多股和测试模式写 JSON
 → 可选调用 LLM 解释 Top N 或指定个股
 ```
 
@@ -39,7 +39,9 @@ python3 scripts/quant_filter.py --code 300604 --with-llm
 python3 scripts/quant_filter.py --code 300604 --json
 ```
 
-`--date` 用于回测或复盘指定交易日，支持 `YYMMDD` 与 `YYYY-MM-DD` 两种格式；未指定时按共享数据层的预期最近交易日运行。脚本会据此读取 `pool/pool_<YYMMDD>.csv`、统一日线库，并写出同日期的 `quant/` 与 `cache/quant_runs/` 文件。
+`--date` 用于回测或复盘指定交易日，支持 `YYMMDD` 与 `YYYY-MM-DD` 两种格式；未指定时按共享数据层的预期最近交易日运行。脚本据此读取日期对应的 Pool 和统一日线库。
+
+按代码或测试名单运行时，显式 `--name` 优先，随后使用估值索引、策略库中截至运行日的最新 Quant 名称、截至运行日的 Pool 名称，最后使用股票代码。全量运行使用当日或显式指定的 Pool 名单及名称。
 
 ### 职责边界
 
@@ -212,6 +214,8 @@ PULLBACK_BUY 买入 20%-30%
 
 ## 三、数据与缓存
 
+全量运行分批读取候选股行情、复权并计算，逐只保留原有历史范围及数据状态，全部批次完成后统一提交策略快照。
+
 每只股票拉取近 200 个交易日：
 
 ```text
@@ -234,11 +238,21 @@ SQLite 日线库 → 缺口检测与补数 → 通达信 TDX/mootdx → 妙想 A
 
 免费核验适配器依赖 `baostock`（项目虚拟环境执行 `.venv/bin/pip install baostock`）。登录连接须设置 10 秒网络超时；登录失败后本轮不再重复连接。依赖缺失、超时或服务暂时不可用时记录 `PENDING`，不得回写或伪造核验成功。
 
-复权状态口径：
+已记录的 `CONFLICT` 不得永久沿用：下一有效交易日运行 Quant 时，对仍参与当前窗口复权的冲突事件逐个重新请求 BaoStock 核验，不受“只核验最新变更事件”的限制。同一事件同一 `run_date` 最多重验一次，已有当日有效行情作为交易日依据；历史日期不触发晚于该日期的冲突重验。通过后更新核验结果并立即恢复该股票本轮计算；仍超差则继续拦截。重验遇到超时、缺数据等失败时保留原冲突证据和拦截状态，记录失败原因与本次运行日期，下一交易日继续重试，不得降为 `PENDING` 绕过门禁。新核验也记录运行日期；旧记录无该字段时以原核验时间的日期作为重验基线。
+
+若同一事件已由第三源核验通过，或符合下述双外部源一致裁决，且内容哈希一致、核验运行日期不晚于当前 `run_date`，则停止该事件的 BaoStock 冲突重验及 `PENDING` 异常重试，复用有效结果；保留两源原始证据。内容变化后不跳过新事件核验；历史日期不得使用未来运行的核验记录免除重试。
+
+第三源使用东方财富历史日线（`eastmoney_qfq`），仅在已有 BaoStock 核验事件为 `CONFLICT` 或 `PENDING`（登录、查询失败或样本缺失）时按需补查；不为无核验记录的历史事件批量取数，BaoStock 正常通过时不调用第三源。第三源获取事件附近的不复权及前复权收盘价，沿用归一化因子误差 `1%`、原始收盘价误差 `0.15%` 门槛；缺少本地应有的样本、证券不符或非有限正价格均视为查询异常，不得通过。HTTP 每次超时10秒，不盲目重试；同一事件同一运行日期最多一次补查。
+
+两源结果按 `verification_source` 分开落库，保留 BaoStock 冲突证据；第三源通过且公司行为内容哈希一致时，该事件有效状态为通过，可恢复当轮 Quant。BaoStock 通过优先使用 BaoStock；其未通过时，第三源有效冲突仍阻断，第三源异常则沿用 BaoStock 原状态（既有冲突不得降为待核验）。第三源已通过的同内容事件复用缓存；失败/冲突下一有效交易日可重试，同日复用。公司行为内容变更后旧第三源结果失效，必须重新核验。输出保留实际核验来源列表。第三源失败不伪造成功、不覆盖原始行情；该补查是核验旁路，不改变日线主备取数链路。
+
+2026-10-30新增双外部源一致裁决：本地计算仍为默认。仅当同一事件的 BaoStock 与东方财富均已成功返回有效样本、两者都因因子偏差超过原门槛而与本地冲突、原始价格均通过核验，才比较两个外部源的归一化事件因子。外部因子相对偏差不超过独立配置的 `max_external_factor_diff_pct=0.01`（百分比）时，采用 BaoStock 的事件因子重新从原始行情复权；保留两个原始 `CONFLICT`，有效来源另标为 `external_consensus_qfq`。外部源不一致、异常、缺样本、事件内容变更或未来核验记录均不能据此放行；继续现有冲突提示和拦截。普通核验通过路径不变，不新增公告检索或因子接口请求。完整契约见[数据参考](market-data-ref.md)。
+
+每次使用外部一致因子必须记录股票、事件日期、本地及两源因子、采用来源和原因；未解决冲突也须记录。Quant JSON、运行摘要、daily 最终提示与进度文件保留这些非阻断提示；成功采用不单独将流水线标为失败或降级。只替换价格因子，原始行情、通达信实派权益、回测持有期现金和股份计算均不改。数据适配版本使用独立 `factor_version` 管理，不改变VCP评分与买点策略版本，不自动重写旧策略结果。
 
 ```text
 NO_ACTION  当前窗口无公司行为
-VERIFIED   当前窗口应用的事件均已通过 BaoStock 抽样核验
+VERIFIED   当前窗口应用的事件均已有有效核验通过（BaoStock 或按需第三源）
 PENDING    通达信事件已应用，但免费核验源暂不可用或尚待核验
 PARTIAL    只核验了当前批次最新事件，窗口内仍有历史事件未核验
 CONFLICT   复权因子或原始价格超出容差；该标的本轮不得进入模型计算
@@ -1256,18 +1270,22 @@ setup_plan_inputs.retest:
 
 这些字段只是把模型二现有买点逻辑的中间事实暴露给模型四；新增或修改这些字段不得改变模型二的 `structure_stage`、`setup_signal`、`setup_score`、`action_hint`。
 
+全量模式使用 `--output-json <路径>` 显式导出 JSON。执行计算时，用 `--csv` 导出到相应模式的默认 CSV 路径，或用 `--quant <路径>` 指定路径。精选 CSV 只包含 `model2_include` 为真的标的；追加 `--include-reject` 导出全部已处理标的。单独使用 `--include-reject` 仍按历史行为导出到默认路径。按日期从策略库导出使用 `scripts/strategy_publish.py quant --date <YYMMDD>`，追加 `--csv-only` 可导出精选 CSV。
+
 输出文件命名规则：
 
-| 运行模式 | CSV | JSON |
+| 运行模式 | 按需导出的 CSV 默认路径 | JSON |
 |----------|-----|------|
-| 全量 | `quant/quant_<YYMMDD>.csv` | `cache/quant_runs/quant_<YYMMDD>.json` |
+| 全量 | `quant/quant_<YYMMDD>.csv` | 显式指定路径或从策略库导出 |
 | 测试 | `quant/quant_<YYMMDD>_test.csv` | `cache/quant_runs/quant_<YYMMDD>_test.json` |
 | 单股 | `quant/single_<code>_<YYMMDD>.csv` | `cache/quant_runs/<code>_<YYMMDD>.json` |
 | 多股 | `quant/multi_<YYMMDD>.csv` | `cache/quant_runs/multi_<YYMMDD>.json` |
 
 只有全量模式允许覆盖 `cache/quant_runs/quant_<YYMMDD>.json`。测试、单股、多股模式不得覆盖全量 JSON，避免 Bloom 消费到测试结果。
 
-全量模式必须先把完整 `results` 写入 `cache/strategy/strategy_data.sqlite`，再从已提交的数据发布 CSV 和 JSON。数据库写入不改变筛选、评分、排序或 LLM 输入；文件仅作为兼容输出。存储与迁移规则见 `instructions/strategy-data.md`。
+全量模式必须先把完整 `results` 写入 `cache/strategy/strategy_data.sqlite`，再按显式请求导出 JSON、CSV 或输出到终端。未请求 CSV 时，`meta.csv_path` 为空。存储与迁移规则见 `instructions/strategy-data.md`。
+
+`--output-json` 在全量模式只改变导出行为，研究回放需用独立运行实例和策略库。
 
 单股模式必须打印终端摘要，并同样写入 JSON。
 
@@ -1310,7 +1328,7 @@ LLM 输入是脚本生成的结构化结果；输出必须为 JSON：
 
 ```text
 主流程继续
-CSV/JSON 照常输出
+全量照常提交策略库，各模式照常输出已请求的文件
 llm_status = failed
 ```
 
@@ -1399,7 +1417,7 @@ Bloom 详细规则见 `instructions/signal-bloom.md`。
 - `RETEST_BUY` 必须是突破后的回踩确认，不能变成突破当天追涨。
 - 过热、放量滞涨、长上影等风险必须进入 `structure_risk_flags`。
 - 脚本可批量运行，也可 `--code` 单股运行。
-- 所有核心判断可从 CSV/JSON 中复盘，不依赖对话上下文。
+- 所有核心判断可从 JSON 中复盘，按需导出的 CSV 可查看入选明细。
 
 待优化项见 `TODO.md`。历史版本由 Git 追溯，复盘记录见 `dev_logs/`。
 

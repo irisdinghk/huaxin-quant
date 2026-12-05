@@ -20,6 +20,7 @@ import requests
 sys.path.insert(0, str(Path(os.path.abspath(__file__)).parents[1]))
 from scripts.data.market_data_service import MarketDataService, resolve_as_of
 from scripts.data.market_data_store import connect_db, create_schema
+from scripts.llm_api import resolve_endpoint
 from scripts.shared import PROJECT_ROOT
 from scripts.strategy_config import load_strategy_config
 from scripts.dashboard_index import update_dashboard_module
@@ -400,6 +401,40 @@ def sector_rows_for_date(universe: pd.DataFrame, blocks: pd.DataFrame, trade_dat
     return rows
 
 
+def load_universe_indicator_bars(conn: sqlite3.Connection, snapshot_date: str, as_of: str, first_target: str | None = None) -> pd.DataFrame:
+    columns = ("code", "trade_date", "high", "low", "close", "volume", "amount")
+    projection = ", ".join(columns)
+    codes = [row[0] for row in conn.execute(
+        "SELECT code FROM universe_members WHERE trade_date=? AND eligible=1 ORDER BY code",
+        (snapshot_date,),
+    )]
+    start = first_target or as_of
+    rows = []
+    for code in codes:
+        rows.extend(conn.execute(
+            f"SELECT {projection} FROM daily_bars WHERE code=? AND trade_date<=? ORDER BY trade_date DESC LIMIT 61",
+            (code, start),
+        ))
+        if start < as_of:
+            rows.extend(conn.execute(
+                f"SELECT {projection} FROM daily_bars WHERE code=? AND trade_date>? AND trade_date<=?",
+                (code, start, as_of),
+            ))
+    return pd.DataFrame.from_records(rows, columns=columns)
+
+
+def load_daily_universe_turnover(conn: sqlite3.Connection, snapshot_date: str, as_of: str) -> pd.Series:
+    rows = conn.execute(
+        """SELECT SUM(b.amount) FROM daily_bars b INDEXED BY idx_daily_bars_date
+           WHERE b.trade_date<=? AND b.amount>0 AND EXISTS (
+               SELECT 1 FROM universe_members u WHERE u.trade_date=? AND u.code=b.code AND u.eligible=1
+           )
+           GROUP BY b.trade_date ORDER BY b.trade_date DESC LIMIT 20""",
+        (as_of, snapshot_date),
+    ).fetchall()
+    return pd.Series([row[0] for row in reversed(rows)], dtype=float)
+
+
 def ensure_sector_baseline(conn: sqlite3.Connection, state_conn: sqlite3.Connection, as_of: str) -> int:
     dates = [row[0] for row in conn.execute("""SELECT trade_date FROM daily_bars
         WHERE code='IDX:000001' AND trade_date<=? ORDER BY trade_date DESC LIMIT 20""", (as_of,))][::-1]
@@ -407,9 +442,7 @@ def ensure_sector_baseline(conn: sqlite3.Connection, state_conn: sqlite3.Connect
     missing = [date for date in dates if date not in existing and date != as_of]
     if not missing:
         return 0
-    universe = pd.read_sql_query("""SELECT b.* FROM daily_bars b JOIN universe_members u ON b.code=u.code
-        WHERE u.trade_date=? AND u.eligible=1 AND b.trade_date<=?""", conn, params=(as_of, as_of))
-    universe = indicators(universe)
+    universe = indicators(load_universe_indicator_bars(conn, as_of, as_of, min(missing)))
     blocks = pd.read_sql_query("""SELECT m.block_kind,m.block_name,m.code FROM block_members m
         JOIN universe_members u ON m.code=u.code WHERE m.snapshot_date=? AND u.trade_date=? AND u.eligible=1""", conn, params=(as_of, as_of))
     for date in missing:
@@ -527,7 +560,7 @@ def classify_market_liquidity(turnover_ratio_5_20: float, breadth_score: float, 
     }
 
 
-def compute_market_liquidity(universe: pd.DataFrame, current: pd.DataFrame, breadth_score: float) -> dict:
+def compute_market_liquidity(daily_amount: pd.Series, current: pd.DataFrame, breadth_score: float) -> dict:
     """Compute auditable all-A turnover facts as an observation-only sidecar."""
     def unavailable(reason: str) -> dict:
         return {
@@ -549,8 +582,6 @@ def compute_market_liquidity(universe: pd.DataFrame, current: pd.DataFrame, brea
             "affects_market_state": False,
         }
 
-    amount_history = universe[pd.to_numeric(universe["amount"], errors="coerce").fillna(0) > 0].copy()
-    daily_amount = amount_history.groupby("trade_date")["amount"].sum().sort_index().tail(20)
     if len(daily_amount) < 20 or float(daily_amount.mean()) <= 0:
         return unavailable("全 A 成交额历史不足 20 个交易日")
     turnover_ratio = float(daily_amount.tail(5).mean() / daily_amount.mean())
@@ -675,10 +706,9 @@ def compute_metrics(conn: sqlite3.Connection, state_conn: sqlite3.Connection, as
     ratio = valid / total if total else 0.0
     if ratio < CONFIG["data"]["minimum_coverage_ratio"]:
         raise RuntimeError(f"全 A 覆盖率不足: {ratio:.2%} ({valid}/{total})")
-    universe = pd.read_sql_query("""SELECT b.* FROM daily_bars b JOIN universe_members u ON b.code=u.code
-        WHERE u.trade_date=? AND u.eligible=1 AND b.trade_date<=?""", conn, params=(snapshot_date, as_of))
-    universe = indicators(universe)
+    universe = indicators(load_universe_indicator_bars(conn, snapshot_date, as_of))
     current = universe[universe.trade_date == as_of].copy()
+    del universe
     current = current[current.ma60.notna()].copy()
     for window in (1, 5, 20, 60):
         current[f"rps{window}_market"] = current[f"ret{window}"].rank(pct=True, method="average") * 100
@@ -696,7 +726,7 @@ def compute_metrics(conn: sqlite3.Connection, state_conn: sqlite3.Connection, as
         "new_high_minus_low_ratio": round(float((current.new_high60.mean() - current.new_low60.mean()) * 100), 2),
     }
     breadth_score = np.mean([breadth["advance_ratio"], breadth["above_ma20_ratio"], breadth["above_ma60_ratio"], max(0, min(100, 50 + breadth["new_high_minus_low_ratio"]))])
-    market_liquidity = compute_market_liquidity(universe, current, float(breadth_score))
+    market_liquidity = compute_market_liquidity(load_daily_universe_turnover(conn, snapshot_date, as_of), current, float(breadth_score))
 
     bench = pd.read_sql_query("SELECT * FROM daily_bars WHERE code LIKE 'IDX:%' AND trade_date<=?", conn, params=(as_of,))
     bench = indicators(bench)
@@ -1535,11 +1565,10 @@ def call_daily_mainline_analysis(as_of: str, candidates: dict, news: dict) -> di
         return result
     if not news.get("items"):
         return daily_mainline_fallback(candidates, news, "no auditable news evidence")
-    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if not api_key:
-        return daily_mainline_fallback(candidates, news, "DEEPSEEK_API_KEY missing")
-    model = settings.get("model", "deepseek-flash")
-    base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+    endpoint = resolve_endpoint(settings.get("model", "deepseek-flash"), ROOT, task="daily_mainline")
+    if not endpoint.api_key:
+        return daily_mainline_fallback(candidates, news, f"{endpoint.key_name} missing")
+    model = endpoint.model
     block_payload = [{key: item[key] for key in ("block_id", "block_type", "block_name", "rank_1", "daily_score", "relative_strength_1", "median_return_1", "up_breadth", "volume_activity", "daily_strong_density", "qualified")} for item in candidates["blocks"]]
     for payload_item, item in zip(block_payload, candidates["blocks"]):
         payload_item["mainline_rank"] = item.get("mainline_rank")
@@ -1572,10 +1601,12 @@ def call_daily_mainline_analysis(as_of: str, candidates: dict, news: dict) -> di
     fallback_thinking = settings.get("fallback_thinking", "disabled")
     for _ in range(int(settings["llm_max_retries"])):
         try:
-            response = requests.post(
-                f"{base_url}/chat/completions", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": model, "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}], "thinking": {"type": thinking_mode}, "temperature": 0.1, "max_tokens": int(settings["llm_max_tokens"]), "response_format": {"type": "json_object"}, "stream": False}, timeout=int(settings.get("llm_timeout_seconds", 120)),
-            )
+            url, headers, body = endpoint.request_args({
+                "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                "thinking": {"type": thinking_mode}, "temperature": 0.1,
+                "max_tokens": int(settings["llm_max_tokens"]), "response_format": {"type": "json_object"}, "stream": False,
+            })
+            response = requests.post(url, headers=headers, json=body, timeout=int(settings.get("llm_timeout_seconds", 120)))
             response.raise_for_status()
             parsed = parse_llm_json_object(completion_content(response.json()))
             if parsed.get("status") not in {"clear", "unclear"}:
@@ -1617,14 +1648,14 @@ def call_daily_mainline_analysis(as_of: str, candidates: dict, news: dict) -> di
                     "narrative_logic": logic,
                     "evidence": [{key: evidence_map[item].get(key, "") for key in
                         ("title", "date", "source", "event_date", "core_timing_basis")} for item in titles],
-                    "provider": "deepseek", "model": model, "thinking_mode": thinking_mode})
+                    "provider": endpoint.provider, "model": model, "thinking_mode": thinking_mode})
                 return result
             return {
                 "status": parsed["status"], "name": name if parsed["status"] == "clear" else "当日无清晰主线",
                 "core_event": core_event, "narrative_logic": logic,
                 "strong_blocks": [{key: value for key, value in block_map[item].items() if key != "leaders"} for item in block_ids], "strong_stocks": linked_stocks,
                 "evidence": [{key: evidence_map[item][key] for key in ("title", "date", "source", "event_date", "core_timing_basis")} for item in titles],
-                "news_status": news["status"], "provider": "deepseek", "model": model, "thinking_mode": thinking_mode,
+                "news_status": news["status"], "provider": endpoint.provider, "model": model, "thinking_mode": thinking_mode,
                 "selection_basis": "event_mainline", "catalyst_status": "verified",
                 "observation_window": "1d",
             }
@@ -1687,11 +1718,10 @@ def validate_market_analysis(analysis: str, report: dict) -> None:
 
 def call_market_llm_analysis(report: dict) -> dict:
     """Return a constrained natural-language interpretation without affecting regime logic."""
-    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if not api_key:
-        return {"status": "skipped", "reason": "DEEPSEEK_API_KEY missing", "analysis": ""}
-    model = CONFIG.get("reporting", {}).get("model", "deepseek-flash")
-    base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+    endpoint = resolve_endpoint(CONFIG.get("reporting", {}).get("model", "deepseek-flash"), ROOT)
+    if not endpoint.api_key:
+        return {"status": "skipped", "reason": f"{endpoint.key_name} missing", "analysis": ""}
+    model = endpoint.model
     system_prompt = (
         "你是A股市场环境解读助手。只根据用户提供的结构化数据，用90-150个中文字符解释当前市场表现；这是硬上限，超过150字视为失败。"
         "帮助读者理解趋势、广度、量能、波动和强弱分化。"
@@ -1711,22 +1741,17 @@ def call_market_llm_analysis(report: dict) -> dict:
     last_error = "unknown"
     for _ in range(retries):
         try:
-            response = requests.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": json.dumps(market_llm_context(report), ensure_ascii=False)},
-                    ],
-                    "thinking": {"type": CONFIG.get("reporting", {}).get("thinking", "disabled")},
-                    "temperature": 0.2,
-                    "max_tokens": max_tokens,
-                    "stream": False,
-                },
-                timeout=60,
-            )
+            url, headers, body = endpoint.request_args({
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(market_llm_context(report), ensure_ascii=False)},
+                ],
+                "thinking": {"type": CONFIG.get("reporting", {}).get("thinking", "disabled")},
+                "temperature": 0.2,
+                "max_tokens": max_tokens,
+                "stream": False,
+            })
+            response = requests.post(url, headers=headers, json=body, timeout=60)
             response.raise_for_status()
             content = completion_content(response.json())
             analysis, tolerant_parse = extract_market_analysis(content)
@@ -1740,12 +1765,12 @@ def call_market_llm_analysis(report: dict) -> dict:
             analysis = re.sub(r"[，；]\s*。", "。", analysis)
             if len(analysis) > 280:
                 raise ValueError("analysis with observation sentence exceeds 280 characters")
-            return {"status": "success", "provider": "deepseek", "model": model,
+            return {"status": "success", "provider": endpoint.provider, "model": model,
                 "parse_mode": "tolerant" if tolerant_parse else "json", "analysis": analysis}
         except Exception as exc:
             last_error = str(exc)[:300]
     print(f"[market_regime] LLM 分析失败（{model}，重试{retries}次）: {last_error}", file=sys.stderr)
-    return {"status": "failed", "reason": last_error, "provider": "deepseek", "model": model, "analysis": ""}
+    return {"status": "failed", "reason": last_error, "provider": endpoint.provider, "model": model, "analysis": ""}
 
 
 def build_market_context(report: dict, sectors: list[dict], stocks: list[dict], state_conn: sqlite3.Connection, as_of: str) -> dict:

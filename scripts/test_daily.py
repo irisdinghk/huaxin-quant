@@ -1,5 +1,6 @@
 import json
 import inspect
+import os
 import sys
 import tempfile
 import unittest
@@ -7,17 +8,25 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import daily, monitor
+from scripts.data.strategy_data_store import connect, save_quant
 from scripts.progress_utils import ProgressTracker
 
 
 class DailyCapitalWorkflowTests(unittest.TestCase):
     DATE = "260810"
 
+    def setUp(self):
+        self.strategy = connect(":memory:")
+        self.addCleanup(self.strategy.close)
+        save_quant(self.strategy, {"meta": {"run_date": "2026-08-10"}, "results": []})
+        patcher = patch.object(daily, "connect_strategy_db", return_value=self.strategy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _build_complete_outputs(self, root: Path, signal_fetch_enabled: bool = True) -> None:
         month = root / "dashboard" / "data" / "202608"
         required = [
             root / "pool" / "pool_260810.csv",
-            root / "cache" / "quant_runs" / "quant_260810.json",
             root / "bloom" / "state" / "bloom_input_260810.json",
             root / "signal_plan" / "signal_plan_260810.json",
             root / "capital" / "capital_observer_260810.json",
@@ -85,7 +94,8 @@ class DailyCapitalWorkflowTests(unittest.TestCase):
         )
 
     def test_capital_observer_command_fetches_the_requested_date(self):
-        with patch.object(daily.subprocess, "run") as run:
+        with patch.object(daily, "run_stage_process") as run:
+            run.return_value = daily.subprocess.CompletedProcess([], 0)
             run.return_value.returncode = 0
             daily.run_capital_observer(self.DATE)
         command = run.call_args.args[0]
@@ -102,7 +112,8 @@ class DailyCapitalWorkflowTests(unittest.TestCase):
         )
 
     def test_ai_daily_report_runs_as_date_scoped_deterministic_step(self):
-        with patch.object(daily.subprocess, "run") as run:
+        with patch.object(daily, "run_stage_process") as run:
+            run.return_value = daily.subprocess.CompletedProcess([], 0)
             run.return_value.returncode = 0
             daily.run_ai_daily_report(self.DATE)
         self.assertEqual(
@@ -124,6 +135,14 @@ class DailyCapitalWorkflowTests(unittest.TestCase):
                 self.assertTrue(daily.verify_pipeline_outputs(self.DATE))
 
             (root / "capital" / "capital_observer_260810.json").unlink()
+            with patch.object(daily, "PROJECT_ROOT", str(root)):
+                self.assertFalse(daily.verify_pipeline_outputs(self.DATE))
+
+    def test_verify_requires_same_date_quant_in_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_complete_outputs(root)
+            self.strategy.execute("DELETE FROM current_documents WHERE module='quant'")
             with patch.object(daily, "PROJECT_ROOT", str(root)):
                 self.assertFalse(daily.verify_pipeline_outputs(self.DATE))
 
@@ -180,7 +199,7 @@ class DailyCapitalWorkflowTests(unittest.TestCase):
         first = type("Result", (), {"returncode": 0})()
         second = type("Result", (), {"returncode": 0})()
         with (
-            patch.object(daily.subprocess, "run", side_effect=[first, second]) as run,
+            patch.object(daily, "run_stage_process", side_effect=[first, second]) as run,
             patch.object(
                 daily,
                 "load_market_llm_meta",
@@ -197,16 +216,44 @@ class DailyCapitalWorkflowTests(unittest.TestCase):
         failed = type("Result", (), {"returncode": 1})()
         success = type("Result", (), {"returncode": 0})()
         command = ["python3", "scripts/example.py"]
-        with patch.object(daily.subprocess, "run", side_effect=[failed, success]) as run:
+        with patch.object(daily, "run_stage_process", side_effect=[failed, success]) as run:
             result = daily.run_command_with_retries(command, label="test")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(run.call_count, 2)
 
     def test_stage_timeout_has_stable_exit_code(self):
         command = [sys.executable, "scripts/example.py"]
-        with patch.object(daily.subprocess, "run", side_effect=daily.subprocess.TimeoutExpired(command, 1)):
+        with patch.object(daily, "run_stage_process", side_effect=daily.subprocess.TimeoutExpired(command, 1)):
             result = daily.run_stage(command, timeout=1)
         self.assertEqual(result.returncode, 124)
+
+    @unittest.skipUnless(hasattr(os, "wait4"), "requires wait4")
+    def test_stage_process_reports_resources_on_real_exit(self):
+        for code in (0, 7):
+            with self.subTest(code=code):
+                result = daily.run_stage_process(
+                    [sys.executable, "-c", f"raise SystemExit({code})"], cwd=daily.PROJECT_ROOT, timeout=5,
+                )
+                self.assertEqual(result.returncode, code)
+                self.assertGreater(result.resource_usage.ru_maxrss, 0)
+
+    @unittest.skipUnless(hasattr(os, "wait4"), "requires wait4")
+    def test_stage_timeout_kills_and_reaps_real_child(self):
+        processes = []
+        real_popen = daily.subprocess.Popen
+
+        def capture(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            processes.append(child)
+            return child
+
+        with patch.object(daily.subprocess, "Popen", side_effect=capture):
+            result = daily.run_stage([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.2)
+        self.assertEqual(result.returncode, 124)
+        self.assertGreater(result.resource_usage.ru_maxrss, 0)
+        child, = processes
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)
 
     def test_progress_tracker_records_failed_root_status(self):
         with tempfile.TemporaryDirectory() as tmp:

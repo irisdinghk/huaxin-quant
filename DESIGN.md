@@ -22,6 +22,8 @@ Huaxin Quant 是面向 A 股的候选发现、信号跟踪和研究复盘系统�
 
 物理存放位置与 Git 跟踪范围是两回事：本实例的 dashboard、daily_research 和 dev_logs 也通过软链访问云盘目录，其中生成数据及人工记录仍默认被 Git 忽略。
 
+本实例的 `position/`、`refer/` 与 `cache/research/` 同样软链至 OneDrive 项目中的同名路径，均由 Git 忽略。只有研究底稿子目录随云盘同步，`cache/` 下的活动数据库继续在本机运行。
+
 ## 3. 当前模块与依赖
 
 | 模块 | 主要输入 | 主要职责与下游 |
@@ -42,7 +44,7 @@ Huaxin Quant 是面向 A 股的候选发现、信号跟踪和研究复盘系统�
 | AI Daily Report | 已发布市场/资金/VCP/信号包 | 确定性汇总 JSON，不调用新 LLM |
 | Watchlist Sync | Bloom 与模型二买点、受管自选账本 | 可选外部自选同步，保留手工自选 |
 
-`daily.py` 是每日总控，直接调用 Bloom 和 Plan 的独立 CLI。`tracker.py` 是按需旧编排入口：读取兼容 Quant JSON，重新调用 Bloom/Plan 函数并写兼容文件，再生成合并日报；它不是只读合并，也未调用独立 CLI 的数据库提交与候选收口流程，不调度估值或持仓，不能替代 daily 或用于修复权威策略状态。
+`daily.py` 是每日总控，直接调用 Bloom 和 Plan 的独立 CLI。`tracker.py` 从策略库读取 Quant，重新调用 Bloom 和 Plan 函数并写兼容文件及合并日报。正式的数据库提交和候选收口由 daily 调用的独立 CLI 完成。
 
 ## 4. 数据、规则、状态与展示
 
@@ -63,7 +65,7 @@ Huaxin Quant 是面向 A 股的候选发现、信号跟踪和研究复盘系统�
 | 数据 | 权威来源 | 兼容/展示产物 |
 |---|---|---|
 | 原始日线与公司行为 | cache/market_data/market_data.sqlite | 按需行情窗口及审计字段 |
-| Pool 候选跟踪、Quant、Plan、Bloom、兑现与生命周期 | cache/strategy/strategy_data.sqlite | Pool CSV、quant CSV、quant_runs JSON、Bloom 状态文件、Plan JSON/Markdown |
+| Pool 候选跟踪、Quant、Plan、Bloom、兑现与生命周期 | cache/strategy/strategy_data.sqlite | Pool CSV、按需导出的 Quant CSV、quant_runs JSON、Bloom 状态文件、Plan JSON/Markdown |
 | 市场派生状态 | cache/market_regime/market_regime.sqlite 及模块发布产物 | market/、Dashboard 市场包 |
 | 资金 | cache/capital_flow/capital_data.sqlite | capital/、Dashboard 资金包 |
 | 宏观 | cache/global_macro/global_macro.sqlite | macro/ 健康与采集摘要 |
@@ -72,7 +74,7 @@ Huaxin Quant 是面向 A 股的候选发现、信号跟踪和研究复盘系统�
 
 每日主链路中的核心策略模块先提交数据库，再发布兼容文件；同日内容变化保留修订，current_documents 指向当前版本。旧文件只作兼容或迁移回退；Tracker 的旧文件写入路径不具备同等提交保证。历史修订存在，不等于已冻结回测使用的全部代码、配置和输入版本。
 
-Quant 全量运行落库的是成功处理标的的完整结果，CSV 默认仅发布纳入展示的标的。单股/多股运行写专用文件，不覆盖全量策略文档。总控的产物核验通过不代表每只 Pool 股票均成功，也不代表复权核验全部通过；个股缺口仍以 Quant stats 和数据状态为依据。
+Quant 全量运行将成功处理标的的完整结果落库，各运行环节从同一策略库读取。JSON 和 CSV 按需导出。单股、多股和测试运行各自写专用 JSON。个股覆盖及复权缺口以 Quant stats 和数据状态为依据。
 
 ## 6. 日期与价格口径
 

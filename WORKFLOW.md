@@ -49,6 +49,8 @@ python3 scripts/daily.py &
 
 每日总控使用运行工作区的 `.tmp/locks/daily.lock` 防止同一工作区内并发总控改写状态；不同工作区不共享这把锁。若锁已被占用，第二次启动会直接失败并显示锁持有者信息。每次子进程调用默认最多运行 6 小时，可通过 `.env` 的 `HUAXIN_STAGE_TIMEOUT_SECONDS` 调整；超时返回 124，再按该阶段重试和失败规则处理。打开面板单独使用 30 秒超时。
 
+总控日志记录每次子命令的耗时和退出码。支持 `wait4` 的系统同时记录操作系统为该次子命令返回的峰值常驻内存和文件系统块读写次数。这些指标不表示整棵进程树的同时内存峰值，读写次数不能换算为字节。市场、回测、VCP 和信号页面可分别核对用时，重试也单独记录。
+
 带选项：
 
 ```bash
@@ -67,7 +69,7 @@ python3 scripts/daily.py --force-refresh &        # 将强制刷新参数传给 
 | bloom | 生命周期落库及候选收口，暂不发布页面 |
 | signal_plan | 次日计划计算、落库及文件发布 |
 | signal_fundamentals | 信号财务补查，失败为非阻断降级 |
-| capital_observer | 当日完整资金观测，显式启用 `--fetch` |
+| capital_observer | 当日完整资金观测，显式启用 `--fetch`。宽基 ETF 随档案发布，次日确认的份额回写原交易日 |
 | dashboard | 市场发布 → 回测 → VCP 页面 → 信号股资金补查及信号页面 |
 | ai_daily_report | 汇总四类页面包，生成确定性研读 JSON |
 | verify | 同日产物、索引、市场 LLM、资金补取及候选收口核验 |
@@ -99,7 +101,9 @@ monitor 每 2 秒刷新一次，机器进度写入 `.tmp/daily_progress_<YYMMDD>
 
 进度终态分为：`done`（通过总控门禁）、`degraded`（核心产物完成但有阶段明确标记降级）和 `failed`（阻断失败）。自选同步关闭时记为 `skipped`；当前 `--skip-pool` 分支仍将 Pool 步骤记为 `done`，应结合命令确认是否真正执行。
 
-资金观测的 `partial` 会记录明细并允许继续，当前总控不会仅因此标记 `degraded`。Quant 的个股处理失败或复权未完全核验也不直接触发总控降级；阅读 `cache/quant_runs/quant_<YYMMDD>.json` 的 stats、结果及数据状态，不能以总状态 `done` 代替个股覆盖核验。产物核验检查必需文件、索引和特定元数据，并非对每个包、每只股票的完整语义校验。
+资金观测的 `partial` 会记录明细并允许继续，当前总控不会仅因此标记 `degraded`。Quant 的个股处理失败或复权未完全核验也不直接触发总控降级；读取策略库中当日 Quant 的 stats、结果及数据状态，也可按需导出 JSON。总控核验包含当日入库记录、必需文件、索引和特定元数据；逐股覆盖以 Quant 状态为准。
+
+Quant 复权遇到本地与两外部源均冲突、但两外部事件因子一致且样本完整时，按模型二指令采用外部因子继续计算；两外部也不一致时继续拦截个股。采用外部因子与未解决冲突均保存在 Quant stats、进度文件和最终运行提示中；这些提示本身不改变总控终态，不新增公告查询或重跑工作流。
 
 ```bash
 python3 scripts/monitor.py --date 260709         # 指定日期
@@ -149,9 +153,11 @@ python3 scripts/rebuild_market_history.py --publish
 
 ## 盘后人工研究
 
-系统执行与人工研究是两条流程。研究先回顾最近的 `daily_research/` 笔记和 `position/current_holdings_discussion.csv`，核对原计划；随后检查目标日行情与系统产物覆盖，复用本地共享行情库和策略库。数据完整且无具体疑点时，直接研究，不因新一轮讨论重跑总控或重复调用外部行情。
+系统执行与人工研究是两条流程。每日人工研究先读运行实例长期指引 `position/manual_stage_participation_framework.md` 和 `position/management_rules.md`，再回顾最近的 `daily_research/` 笔记、滚动跟踪表及 `position/current_holdings_discussion.csv`，核对原计划；随后检查目标日行情与系统产物覆盖，复用本地共享行情库和策略库。数据完整且无具体疑点时，直接研究，不因新一轮讨论重跑总控或重复调用外部行情。
 
 候选初筛按 [opportunity-screening.md](instructions/opportunity-screening.md)，讨论后合并到当日研究笔记。补查条件、数据口径、分时证据边界和持仓事实优先级统一按 [AGENTS](AGENTS.md) 第7—9节；人工研究不自动写成交、改策略或触发自选同步。
+
+结构研究通过后按长期指引维护阶段参与计划，框架正文和迭代保存在稳定入口及其历史版本目录，日记只留当日验证、操作和修订经过，不另维护一份现行规则。该流程不改自动Signal Plan或其他系统模块。
 
 ## 独立执行模型三估值分析
 
@@ -269,8 +275,8 @@ python3 scripts/run_valuation.py --code 300442 --no-publish
 |------|------|------|
 | 策略库 | `cache/strategy/strategy_data.sqlite` | Pool 候选跟踪、Quant、Plan、Bloom、兑现事件与生命周期的权威存储 |
 | 模型一 | `pool/pool_<YYMMDD>.csv` | 核心质量与 RS 扩展合并候选池 |
-| 模型二 | `quant/quant_<YYMMDD>.csv` | 默认仅含纳入展示的标的，不是全量研究输入 |
-| 模型二 | `cache/quant_runs/quant_<YYMMDD>.json` | 策略库的兼容全量结果及统计；Bloom / Plan 优先读数据库，文件作回退 |
+| 模型二 | `quant/quant_<YYMMDD>.csv` | 按需导出的精选标的表，使用 `strategy_publish.py quant --date <YYMMDD> --csv-only` |
+| 模型二 | `cache/quant_runs/quant_<YYMMDD>.json` | 策略库全量结果的按需导出，使用 `strategy_publish.py quant --date <YYMMDD>` |
 | Bloom | `bloom/bloom_<YYMMDD>.md` | Bloom 日报 |
 | Bloom | `bloom/state/bloom_state.csv` | 跨日状态表 |
 | Bloom | `bloom/state/bloom_events.jsonl` | 事件流水 |
@@ -302,10 +308,18 @@ python3 scripts/init_runtime.py
 - 浏览器无法自动启动 → 不影响已生成的页面数据，可手动打开 `dashboard/index.html`
 - 数据异常 → Bloom 标记 `DATA_ISSUE`，不删除候选
 
+## 长期归档管理
+
+月末人工盘点已结束的实验、超出回滚用途的旧备份和可重建的大型产物。归档统一存放在运行实例根目录的 `archive/`，执行说明见 `archive/归档说明.md`，逐包状态见 `archive/catalog.json`。压缩包按 `huaxin_quant_YYYYMMDD_<主题>.tar.gz` 命名，使用相对运行实例的原路径打包，生成同名 SHA-256 校验文件。
+
+先做本地内容校验并登记，再上传夸克并记录实际云端位置和日期。云端下载副本通过 SHA-256 校验并在隔离目录试解包后，确认原目录已无运行或回滚依赖，再按确认的范围清理本地大文件。原位置保留必要的说明、清单和验收摘要及归档索引；清理完成后更新台账。
+
+每月归档盘点时，为 DESIGN.md「权威数据与兼容发布」所列的五个活动 SQLite 库制作全量快照（行情、策略、市场状态、资金、宏观）。在每日写入结束后用 SQLite 在线备份接口逐库导出至本机临时目录，保留相对运行实例的路径，逐库执行 `PRAGMA integrity_check`。五库对应各自备份时点。将快照打包上传夸克网盘「投研文件备份」，回下载校验 SHA-256、隔离解包并核对各库后，清理本次临时副本。本地归档索引保留范围、校验值、恢复说明及验证结果。真实交易账本仍走持仓目录的备份流程。月度备份独立于每日总控。
+
 ## 维护原则
 
 - 改模型规则：先改 `instructions/*.md`，再改 `scripts/*.py`。
-- 本地数据产物不提交 Git：`cache/`、`pool/`、`quant/`、`bloom/`、`signal_plan/`、`tracker/`、`reports/`、`.tmp/`。
+- 本地数据产物不提交 Git：`cache/`、`pool/`、`quant/`、`bloom/`、`signal_plan/`、`tracker/`、`reports/`、`archive/`、`.tmp/`。
 - 提交只包含源文件、指令卡和文档。
 
 ## 验证与运行健康

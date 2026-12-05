@@ -24,8 +24,10 @@ import atexit
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -34,7 +36,12 @@ from scripts.shared import PROJECT_ROOT, default_pipeline_date
 from scripts.progress_utils import ProgressTracker
 from scripts.io_utils import FileLock, LockBusyError
 from scripts.daily_ai_report import SCHEMA_VERSION as AI_REPORT_SCHEMA_VERSION
-from scripts.data.strategy_data_store import connect as connect_strategy_db, pool_tracking_pending_count
+from scripts.data.strategy_data_store import (
+    connect as connect_strategy_db,
+    document_dates,
+    pool_tracking_pending_count,
+    require_quant_document,
+)
 
 PROGRESS_DIR = Path(PROJECT_ROOT) / ".tmp"
 DAILY_LOCK_PATH = PROGRESS_DIR / "locks" / "daily.lock"
@@ -82,14 +89,54 @@ def _stage_timeout_seconds() -> float:
     return float(os.environ.get("HUAXIN_STAGE_TIMEOUT_SECONDS", "21600"))
 
 
+def run_stage_process(command, *, cwd, timeout):
+    if not hasattr(os, "wait4"):
+        return subprocess.run(command, cwd=cwd, timeout=timeout)
+    process = subprocess.Popen(command, cwd=cwd)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+            if pid:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            time.sleep(min(remaining, 0.05))
+    except BaseException as exc:
+        try:
+            os.kill(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _, status, usage = os.wait4(process.pid, 0)
+        process.returncode = os.waitstatus_to_exitcode(status)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            exc.resource_usage = usage
+        raise
+    process.returncode = os.waitstatus_to_exitcode(status)
+    result = subprocess.CompletedProcess(command, process.returncode)
+    result.resource_usage = usage
+    return result
+
+
 def run_stage(command, *, timeout=None):
     """Run one stage with a finite lifetime and a stable timeout exit code."""
     effective_timeout = _stage_timeout_seconds() if timeout is None else timeout
+    started = time.monotonic()
     try:
-        return subprocess.run(command, cwd=PROJECT_ROOT, timeout=effective_timeout)
-    except subprocess.TimeoutExpired:
+        result = run_stage_process(command, cwd=PROJECT_ROOT, timeout=effective_timeout)
+    except subprocess.TimeoutExpired as exc:
         print(f"[daily] [ERR] 阶段超时（{effective_timeout:g}s）: {' '.join(map(str, command))}")
-        return subprocess.CompletedProcess(command, 124)
+        result = subprocess.CompletedProcess(command, 124)
+        result.resource_usage = getattr(exc, "resource_usage", None)
+    elapsed = time.monotonic() - started
+    usage = getattr(result, "resource_usage", None)
+    resources = ""
+    if usage is not None:
+        rss_mib = usage.ru_maxrss / (1024 ** 2 if sys.platform == "darwin" else 1024)
+        resources = f"，峰值 RSS {rss_mib:.1f} MiB，块读 {usage.ru_inblock}，块写 {usage.ru_oublock}"
+    print(f"[daily] 子命令耗时 {elapsed:.2f}s，退出码 {result.returncode}{resources}: {' '.join(map(str, command))}", flush=True)
+    return result
 
 
 def run_command_with_retries(command, *, attempts=2, label="步骤"):
@@ -132,6 +179,20 @@ def run_quant(date_yy, pool_path, progress_path):
         "--progress-file", str(progress_path),
     ]
     return run_stage(cmd)
+
+
+def load_quant_adjustment_warnings(date_yy):
+    expected = datetime.strptime(date_yy, "%y%m%d").strftime("%Y-%m-%d")
+    with connect_strategy_db() as conn:
+        payload = require_quant_document(conn, expected)
+    return (payload.get("stats") or {}).get("adjustment_warnings", [])
+
+
+def print_quant_adjustment_warnings(warnings):
+    if warnings:
+        print(f"[daily] 复权提示（{len(warnings)}项）：")
+        for item in warnings:
+            print(f"  ⚠ {item['code']} {item['name']} {item['ex_date']}: {item['reason']}")
 
 
 def run_bloom(date_yy, progress_path):
@@ -251,7 +312,6 @@ def verify_pipeline_outputs(date_yy):
     month_dir = root / "dashboard" / "data" / f"20{date_yy[:4]}"
     required = [
         root / "pool" / f"pool_{date_yy}.csv",
-        root / "cache" / "quant_runs" / f"quant_{date_yy}.json",
         root / "bloom" / "state" / f"bloom_input_{date_yy}.json",
         root / "signal_plan" / f"signal_plan_{date_yy}.json",
         root / "capital" / f"capital_observer_{date_yy}.json",
@@ -267,6 +327,8 @@ def verify_pipeline_outputs(date_yy):
     missing = [str(path.relative_to(root)) for path in required if not path.exists()]
     expected_date = datetime.strptime(date_yy, "%y%m%d").strftime("%Y-%m-%d")
     with connect_strategy_db() as strategy_conn:
+        if expected_date not in document_dates(strategy_conn, "quant"):
+            missing.append(f"策略库缺少 Quant 日快照:{expected_date}")
         pending_tracking = pool_tracking_pending_count(strategy_conn, expected_date)
     if pending_tracking:
         missing.append(f"Pool候选生命周期待收口:{pending_tracking}")
@@ -424,10 +486,12 @@ def main():
     pool_path = Path(PROJECT_ROOT) / "pool" / f"pool_{date_yy}.csv"
 
     errors = []
+    quant_warnings = []
 
     def stop_after(stage):
         tracker.mark_failed(errors[-1] if errors else f"{stage} 失败")
         print(f"[daily] {stage} 失败，流水线中止。共 {len(errors)} 个错误")
+        print_quant_adjustment_warnings(quant_warnings)
         sys.exit(1)
 
     # ── Step 1: Shared market data update ──
@@ -464,7 +528,14 @@ def main():
         errors.append(f"quant: exit {result.returncode}")
         tracker.step_done("quant", error=f"exit {result.returncode}")
     else:
+        try:
+            quant_warnings = load_quant_adjustment_warnings(date_yy)
+        except (OSError, ValueError) as exc:
+            errors.append(f"quant: invalid adjustment warnings: {exc}")
+            tracker.step_done("quant", error=str(exc))
+            stop_after("Quant")
         tracker.step_done("quant")
+        tracker.step_update("quant", warnings=quant_warnings)
         print(f"[daily] [OK] quant done")
 
     if any("quant" in e for e in errors):
@@ -598,6 +669,7 @@ def main():
             tracker.step_done("zixuan")
             print(f"[daily] [OK] zixuan done")
 
+    print_quant_adjustment_warnings(quant_warnings)
     if errors:
         tracker.mark_failed(errors[-1])
         print(f"[daily] 流水线中止，共 {len(errors)} 个错误")

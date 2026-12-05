@@ -26,6 +26,7 @@ from scripts.data.strategy_data_store import (
     connect as connect_strategy_db,
     load_buy_point_events,
     load_document as load_strategy_document,
+    load_quant_subset,
     load_vcp_selection_events,
     buy_event_id,
     lifecycle_latest,
@@ -35,8 +36,6 @@ from scripts.data.strategy_data_store import (
 
 
 ROOT = Path(PROJECT_ROOT)
-QUANT_DIR = ROOT / "cache" / "quant_runs"
-PLAN_DIR = ROOT / "signal_plan"
 MARKET_CONTEXT_DIR = ROOT / "market" / "data"
 MARKET_REPORT_DIR = ROOT / "market"
 MARKET_DB = ROOT / "cache" / "market_data" / "market_data.sqlite"
@@ -103,32 +102,7 @@ def safe_float(value) -> float | None:
         return None
 
 
-def quant_rows(date_value: str) -> tuple[dict, dict[str, dict]]:
-    trade_date = iso_date(date_value)
-    payload = None
-    if Path(QUANT_DIR).resolve() == (ROOT / "cache" / "quant_runs").resolve():
-        with connect_strategy_db() as strategy_conn:
-            payload = load_strategy_document(strategy_conn, "quant", trade_date)
-    if payload is not None:
-        rows = {
-            str(row.get("code") or "").zfill(6): row
-            for row in payload.get("results", [])
-            if str(row.get("code") or "").strip("0")
-        }
-        return payload, rows
-    path = QUANT_DIR / f"quant_{date_value}.json"
-    if not path.exists():
-        return {}, {}
-    payload = load_json(path)
-    rows = {
-        str(row.get("code") or "").zfill(6): row
-        for row in payload.get("results", [])
-        if str(row.get("code") or "").strip("0")
-    }
-    return payload, rows
-
-
-def discover_events(report_date_yy: str, calendar: list[str]) -> list[dict]:
+def discover_events(report_date_yy: str, calendar: list[str], *, strategy_conn: sqlite3.Connection) -> list[dict]:
     """Return first realized next-session entry for each structure/family/action."""
     report_date = iso_date(report_date_yy)
     valid_dates = [value for value in calendar if value <= report_date]
@@ -136,22 +110,16 @@ def discover_events(report_date_yy: str, calendar: list[str]) -> list[dict]:
     events: list[dict] = []
     for index, plan_date in enumerate(valid_dates[:-1]):
         entry_date = valid_dates[index + 1]
-        plan_stamp = date_yy(plan_date)
-        plan_path = PLAN_DIR / f"signal_plan_{plan_stamp}.json"
-        plan_payload = None
-        if Path(PLAN_DIR).resolve() == (ROOT / "signal_plan").resolve():
-            with connect_strategy_db() as strategy_conn:
-                plan_payload = load_strategy_document(strategy_conn, "signal_plan", plan_date)
-        if plan_payload is None and not plan_path.exists():
-            continue
+        plan_payload = load_strategy_document(strategy_conn, "signal_plan", plan_date)
         if plan_payload is None:
-            plan_payload = load_json(plan_path)
-        source_payload, source_rows = quant_rows(plan_stamp)
-        entry_payload, entry_rows = quant_rows(date_yy(entry_date))
+            continue
+        plans = plan_payload.get("plans", [])
+        codes = {str(plan.get("code") or "").zfill(6) for plan in plans} - {"000000"}
+        strategy_version, entry_rows = load_quant_subset(strategy_conn, entry_date, codes)
         if not entry_rows:
             continue
-        strategy_version = entry_payload.get("meta", {}).get("strategy_version", "")
-        for plan in plan_payload.get("plans", []):
+        _, source_rows = load_quant_subset(strategy_conn, plan_date, set(entry_rows))
+        for plan in plans:
             code = str(plan.get("code") or "").zfill(6)
             actual = entry_rows.get(code)
             if actual is None:
@@ -192,7 +160,7 @@ def load_bars(conn: sqlite3.Connection, codes: list[str], start_date: str, end_d
              WHERE code IN ({placeholders}) AND trade_date BETWEEN ? AND ?
              ORDER BY code,trade_date""",
         [*codes, start_date, end_date],
-    ).fetchall()
+    )
     result: dict[str, dict[str, float]] = {}
     for code, trade_date, close in rows:
         result.setdefault(code, {})[trade_date] = float(close)
@@ -971,8 +939,8 @@ def build_context(report_date_yy: str) -> dict:
         calendar = trading_calendar(conn, iso_date(report_date_yy))
     finally:
         conn.close()
-    discovered = discover_events(report_date_yy, calendar)
     with connect_strategy_db() as strategy_conn:
+        discovered = discover_events(report_date_yy, calendar, strategy_conn=strategy_conn)
         save_buy_point_events(strategy_conn, discovered)
         persisted = load_buy_point_events(strategy_conn, iso_date(report_date_yy))
         structure_selections = load_vcp_selection_events(

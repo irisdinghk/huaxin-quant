@@ -15,13 +15,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(os.path.abspath(__file__)).parents[1]))
 from scripts.shared import PROJECT_ROOT
-from scripts.plan_realization import realized_events_for_date
+from scripts.plan_realization import iso_date, realized_events_for_date
 from scripts.dashboard_index import update_dashboard_module
+from scripts.data.strategy_data_store import connect as connect_strategy_db, require_quant_document
 
 
 ROOT = Path(PROJECT_ROOT)
 BLOOM_INPUT_DIR = ROOT / "bloom" / "state"
-QUANT_RUN_DIR = ROOT / "cache" / "quant_runs"
 POOL_DIR = ROOT / "pool"
 MARKET_DATA_DB = ROOT / "cache" / "market_data" / "market_data.sqlite"
 MARKET_REGIME_DB = ROOT / "cache" / "market_regime" / "market_regime.sqlite"
@@ -41,6 +41,79 @@ SOURCE_LABELS = {
     "EXPANSION_RS": ("RS扩展池", "expansion"),
     "BOTH": ("双通道", "both"),
 }
+SCORE_DETAIL_TOP_FIELDS = (
+    "schema", "strategy_version", "status", "total", "basic", "extension",
+    "score_maximum", "structure_stage", "extension_score_adjustments", "reasons",
+)
+SCORE_DETAIL_IMPULSE_FIELDS = (
+    "status", "anchor_id", "base_date", "base_close", "peak_date", "peak_close",
+    "retention_low_date", "retention_low_close", "retention_raw", "retention_coefficient",
+    "quality", "contribution", "no_down_days", "metrics", "reasons",
+)
+SCORE_DETAIL_SUMMARY_FIELDS = ("status", "score", "checks", "reasons")
+CONTRACTION_DISPLAY_FIELDS = (
+    "start_date", "end_date", "start_close", "end_close", "high_price", "low_price",
+    "close_pullback_pct", "duration_days", "avg_volume", "recovery_pct", "confirmation_status",
+)
+SECTOR_DISPLAY_FIELDS = (
+    "block_name", "sector_state", "sector_phase", "sector_health", "sector_health_level",
+    "sector_health_score", "short_pulse", "data_status", "rank_20", "relative_strength_20",
+    "history_basis",
+)
+
+
+def compact_structure_score_details(details):
+    """Keep display & consistency-check score facts; full scan traces remain in Model 2 SQLite/CSV."""
+    if not isinstance(details, dict):
+        return details
+    compact = {field: details[field] for field in SCORE_DETAIL_TOP_FIELDS if field in details}
+    impulse = details.get("impulse")
+    if isinstance(impulse, dict):
+        compact["impulse"] = {field: impulse[field] for field in SCORE_DETAIL_IMPULSE_FIELDS if field in impulse}
+    elif "impulse" in details:
+        compact["impulse"] = impulse
+    evidence = details.get("impulse_evidence")
+    if isinstance(evidence, dict):
+        selected = evidence.get("selected")
+        if isinstance(selected, dict):
+            compact_selected = {}
+            anchor = selected.get("anchor")
+            if isinstance(anchor, dict):
+                compact_selected["anchor"] = {k: anchor[k] for k in ("anchor_id",) if k in anchor}
+            if "group_round_numbers" in selected:
+                compact_selected["group_round_numbers"] = selected["group_round_numbers"]
+            price = selected.get("price")
+            if isinstance(price, dict):
+                compact_selected["price"] = {k: price[k] for k in ("advance_days",) if k in price}
+            retention = selected.get("retention")
+            if isinstance(retention, dict):
+                compact_selected["retention"] = {
+                    k: retention[k] for k in ("current_close_retention_pct",) if k in retention
+                }
+            compact["impulse_evidence"] = {"selected": compact_selected}
+    for key in ("terminal_micro", "contraction_quality"):
+        section = details.get(key)
+        if isinstance(section, dict):
+            compact[key] = {field: section[field] for field in SCORE_DETAIL_SUMMARY_FIELDS if field in section}
+        elif key in details:
+            compact[key] = section
+    return compact
+
+
+def compact_contractions(items) -> list:
+    if not isinstance(items, list):
+        return []
+    return [
+        {field: item[field] for field in CONTRACTION_DISPLAY_FIELDS if field in item}
+        if isinstance(item, dict) else item
+        for item in items
+    ]
+
+
+def compact_sector(sector) -> dict:
+    if not isinstance(sector, dict):
+        return {}
+    return {field: sector[field] for field in SECTOR_DISPLAY_FIELDS if field in sector}
 
 
 def normalize_date(value: str) -> str:
@@ -211,7 +284,6 @@ def compact_candidate(row: dict, quant: dict, industry: dict) -> dict:
         "destructive_reset_rebuild_ready": "destructive_reset_rebuild_ready",
         "destructive_reset_rebuild_checks": "destructive_reset_rebuild_checks",
         "rebuild_contraction_count": "rebuild_contraction_count",
-        "rebuild_contraction_group": "rebuild_contraction_group",
     }
     for target, source in quant_overrides.items():
         if source in quant:
@@ -220,14 +292,15 @@ def compact_candidate(row: dict, quant: dict, industry: dict) -> dict:
         result[field] = quant.get(field, "")
     # The full contraction scan is retained in Model 2 for audit.  The dashboard
     # must show only the group selected as the current valid VCP structure.
-    result["contractions"] = quant.get("contraction_group", [])
-    result["rebuild_contractions"] = quant.get("rebuild_contraction_group", []) or []
+    result["contractions"] = compact_contractions(quant.get("contraction_group", []))
+    result["rebuild_contractions"] = compact_contractions(quant.get("rebuild_contraction_group", []) or [])
     result["contraction_extension_tags"] = quant.get("contraction_extension_tags", []) or []
     result["contraction_extension_score"] = quant.get("contraction_extension_score", 0) or 0
     result["contraction_extensions"] = quant.get("contraction_extensions", []) or []
     for field in ("structure_score_policy_id", "structure_score_calibration_date", "structure_score_maximum",
-                  "structure_scoring_status", "structure_score_details", "contraction_quality_score", "contraction_quality_tags"):
+                  "structure_scoring_status", "contraction_quality_score", "contraction_quality_tags"):
         result[field] = quant.get(field)
+    result["structure_score_details"] = compact_structure_score_details(quant.get("structure_score_details"))
     result["volume_pattern"] = display_vcp_text(result.get("volume_pattern"))
     result["structure_conditions"] = display_vcp_text(result["structure_conditions"])
     result["structure_misses"] = display_vcp_text(result["structure_misses"])
@@ -241,7 +314,7 @@ def compact_candidate(row: dict, quant: dict, industry: dict) -> dict:
         result["next_watch_point"] = "等待 MA20 站上 MA60、MA60 不再下行，并连续 3 日收盘站上 MA60"
         result["llm_insight"] = ""
     result["sw_l2_name"] = industry.get("sw_l2_name", "")
-    result["sector"] = industry.get("sector", {})
+    result["sector"] = compact_sector(industry.get("sector", {}))
     return result
 
 
@@ -259,8 +332,10 @@ def build_context(date_yy: str) -> dict:
     if not bloom_path.exists():
         raise FileNotFoundError(f"未找到 {bloom_path.name}")
     bloom = load_json(bloom_path)
-    quant_path = QUANT_RUN_DIR / f"quant_{date_yy}.json"
-    quant_results = load_json(quant_path).get("results", []) if quant_path.exists() else []
+    with connect_strategy_db() as conn:
+        quant = require_quant_document(conn, iso_date(date_yy))
+        realized = realized_events_for_date(conn, date_yy, SIGNAL_PLAN_DIR, MARKET_DATA_DB, quant)
+    quant_results = quant.get("results", [])
     quant_by_code = {str(row.get("code", "")).zfill(6): row for row in quant_results}
     sections = bloom.get("sections", {})
     active = sections.get("active", [])
@@ -273,7 +348,6 @@ def build_context(date_yy: str) -> dict:
     }
     display_rows = [(row, "PRE_BREAKOUT") for row in active]
     display_rows.extend((row, "POST_BREAKOUT") for row in post_breakout)
-    realized = realized_events_for_date(date_yy, SIGNAL_PLAN_DIR, QUANT_RUN_DIR, MARKET_DATA_DB)
     realized_by_key = {
         (str(event.get("code", "")).zfill(6), event.get("setup_type")): event
         for event in realized
@@ -313,7 +387,7 @@ def build_context(date_yy: str) -> dict:
     summary["trend_rebuild_total"] = sum(row.get("model2_stage") == "TREND_REBUILD" for row in candidates)
     return {
         "meta": {"run_date": bloom.get("summary", {}).get("date"), "source": bloom_path.name,
-                 "quant_source": quant_path.name if quant_path.exists() else None},
+                 "quant_source": "strategy_data.sqlite"},
         "summary": summary,
         "candidates": candidates,
     }
@@ -328,7 +402,7 @@ def publish(date_yy: str) -> Path:
     output.write_text(
         "window.QUANT_DASHBOARD_VCP_CONTEXTS = window.QUANT_DASHBOARD_VCP_CONTEXTS || {};\n"
         f"window.QUANT_DASHBOARD_VCP_CONTEXTS[{json.dumps(date_yy)}] = "
-        + json.dumps(context, ensure_ascii=False) + ";\n",
+        + json.dumps(context, ensure_ascii=False, separators=(",", ":")) + ";\n",
         encoding="utf-8",
     )
     write_dashboard_index()

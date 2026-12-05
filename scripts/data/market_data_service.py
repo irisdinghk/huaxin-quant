@@ -11,11 +11,17 @@ import pandas as pd
 from scripts.data.market_data_store import BLOCK_DIR, DB_PATH, connect_db, create_schema
 from scripts.data.corporate_actions import (
     BaoStockVerifier,
+    EastmoneyVerifier,
     apply_point_in_time_qfq,
+    effective_verifications,
+    external_factor_consensus,
+    fallback_verification_passed,
     load_actions,
     reclassify_verifications,
+    retry_conflicting_verifications,
     save_verification,
     sync_tdx_actions,
+    supplement_verifications,
     verification_status,
 )
 from scripts.data.tdx_block_data import TDXBlockSource
@@ -281,6 +287,7 @@ class MarketDataService:
                 cfg = adjustment_config or {}
                 source = TDXBlockSource()
                 verifier = BaoStockVerifier()
+                fallback_verifier = EastmoneyVerifier()
                 try:
                     for code in list(frames):
                         sync = sync_tdx_actions(conn, source, code, as_of, force=force_refresh)
@@ -315,6 +322,7 @@ class MarketDataService:
                             pending = [
                                 item for item in actions
                                 if item["date"] in applied_dates and item["date"] in pending_dates
+                                and not fallback_verification_passed(conn, code, item, as_of, cfg, raw_frame)
                             ]
                         if pending:
                             candidate = max(pending, key=lambda item: item["date"])
@@ -331,12 +339,39 @@ class MarketDataService:
                                     "max_factor_diff_pct": None, "max_raw_close_diff_pct": None,
                                     "detail": {"error": str(exc)},
                                 }
-                            save_verification(conn, code, candidate, verified)
-                        adjustment_status = verification_status(conn, code, applied)
+                            save_verification(conn, code, candidate, verified, run_date=as_of)
+                        retry_conflicting_verifications(
+                            conn, code, applied, raw_frame, as_of, verifier, cfg,
+                        )
+                        supplement_verifications(
+                            conn, code, applied, raw_frame, as_of, fallback_verifier, cfg,
+                        )
+                        overrides = [
+                            resolution for action in applied
+                            if (resolution := external_factor_consensus(conn, code, action, as_of, raw_frame, cfg))
+                        ]
+                        if overrides:
+                            adjusted, applied = apply_point_in_time_qfq(
+                                raw_frame, actions, as_of,
+                                {item["ex_date"]: item["adopted_factor"] for item in overrides},
+                            )
+                        effective = effective_verifications(conn, code, applied, as_of, raw_frame, cfg)
+                        adjustment_status = verification_status(conn, code, applied, as_of, raw_frame, cfg)
+                        warnings = [{"kind": "external_consensus", **item} for item in overrides]
+                        warnings.extend({
+                            "kind": "unresolved_conflict", "ex_date": action["date"],
+                            "reason": "复权冲突未解决，未满足外部因子一致裁决条件，已拦截该股票",
+                        } for action, (state, _) in zip(applied, effective) if state == "CONFLICT")
+                        verification_sources = {source for _, source in effective}
+                        if overrides:
+                            verification_sources.update({"baostock_qfq", "eastmoney_qfq"})
                         metadata = {
                             "price_mode": price_mode,
                             "adjustment_status": adjustment_status,
-                            "factor_version": str(cfg.get("factor_version", "qfq_v1")),
+                            "adjustment_verification_sources": sorted(verification_sources),
+                            "adjustment_factor_overrides": overrides,
+                            "adjustment_warnings": warnings,
+                            "factor_version": str(cfg.get("factor_version", "qfq_v2_external_consensus")),
                             "applied_action_count": len(applied),
                             "latest_corporate_action_date": applied[-1]["date"] if applied else None,
                         }
@@ -345,13 +380,14 @@ class MarketDataService:
                             frames.pop(code, None)
                             status[code].update({
                                 "source": "adjustment_conflict",
-                                "error": "通达信公司行为与 BaoStock 抽样核验冲突",
+                                "error": "通达信公司行为复权核验冲突（详见各源核验记录）",
                                 "retryable": False,
                             })
                         else:
                             frames[code] = adjusted
                 finally:
                     verifier.close()
+                    fallback_verifier.close()
             else:
                 for code in status:
                     status[code].update({
