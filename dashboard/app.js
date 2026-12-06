@@ -2,7 +2,7 @@ const MODULES = { market: "市场环境", capital: "资金观测", vcp: "VCP结�
 const HIDDEN_NAV_MODULES = new Set(["backtest", "valuation"]);
 const LABELS = { industry_sw_l1: "申万一级", industry_sw_l2: "申万二级", gn: "概念题材", fg: "风格特征" };
 const INDEX_LABELS = { shanghai_composite: "上证综指", csi300: "沪深300", csi500: "中证500", csi1000: "中证1000", chinext: "创业板指", star50: "科创50" };
-let context, capitalContext, vcpContext, signalsContext, backtestContext, marketRenderedContext = null, vcpRenderedContext = null, vcpFilter = "PRE_BREAKOUT_FOCUS", signalsFilter="ALL", backtestFilter="ALL", backtestSampleWindow="90D", backtestConditionHorizon=10, backtestStructurePage=1, backtestStructureStage="ALL", backtestStructureWindow="90D", vcpSelectedCode, signalsSelectedCode, capitalSelectedCode, calendarMonth, currentKind = "industry_sw_l2", rankWindow = "rank_20", selectedName, matrixSelectedName, activeModule = "market";
+let context, capitalContext, vcpContext, signalsContext, backtestContext, marketRenderedContext = null, vcpRenderedContext = null, vcpFilter = "PRE_BREAKOUT_FOCUS", vcpSearchQuery = "", vcpSearchComposing = false, signalsFilter="ALL", backtestFilter="ALL", backtestSampleWindow="90D", backtestConditionHorizon=10, backtestStructurePage=1, backtestStructureStage="ALL", backtestStructureWindow="90D", vcpSelectedCode, signalsSelectedCode, capitalSelectedCode, calendarMonth, currentKind = "industry_sw_l2", rankWindow = "rank_20", selectedName, matrixSelectedName, activeModule = "market";
 const pendingContextLoads = new Map();
 function loadScriptContext(globalKey, date, src, errorMessage) {
   const all = window[globalKey] || {};
@@ -262,7 +262,7 @@ function renderCalendar(focusSelector = "") {
 }
 
 function renderModuleNav() { $("module-nav").innerHTML = Object.entries(MODULES).filter(([key]) => !HIDDEN_NAV_MODULES.has(key)).map(([key, label]) => `<button class="${key === activeModule ? "active" : ""}" data-module="${key}">${label}</button>`).join(""); $("module-nav").querySelectorAll("button").forEach((b) => b.onclick = () => { activeModule = b.dataset.module; renderModuleNav(); renderModule(); }); }
-function renderModule() { const market = $("market-content"), capital = $("capital-content"), vcp = $("vcp-content"), signals=$("signals-content"), backtest=$("backtest-content"), placeholder = $("module-placeholder"), date = $("date-control"); document.querySelector(".shell")?.classList.toggle("is-split-workspace", activeModule === "vcp" || activeModule === "signals"); resetSplitScrollState(); market.classList.add("hidden");capital.classList.add("hidden");vcp.classList.add("hidden");signals.classList.add("hidden");backtest.classList.add("hidden"); placeholder.classList.add("hidden"); date.classList.add("hidden"); if (activeModule === "market") { market.classList.remove("hidden"); date.classList.remove("hidden"); return; } if (activeModule === "capital") { capital.classList.remove("hidden"); date.classList.remove("hidden"); return; } if (activeModule === "vcp") { vcp.classList.remove("hidden"); date.classList.remove("hidden"); return; } if(activeModule==="signals"){signals.classList.remove("hidden");date.classList.remove("hidden");return;} if(activeModule==="backtest"){backtest.classList.remove("hidden");date.classList.remove("hidden");return;} placeholder.innerHTML = `<p class="section-label">${MODULES[activeModule]}</p><h2>模块尚未发布展示数据</h2><p>后续该模块将通过 <code>dashboard/data/</code> 发布独立数据包，由本面板只读展示。</p>`; placeholder.classList.remove("hidden"); }
+function renderModule() { const market = $("market-content"), capital = $("capital-content"), vcp = $("vcp-content"), signals=$("signals-content"), backtest=$("backtest-content"), placeholder = $("module-placeholder"), date = $("date-control"), vcpSearch = $("vcp-nav-search"); document.querySelector(".shell")?.classList.toggle("is-split-workspace", activeModule === "vcp" || activeModule === "signals"); vcpSearch?.classList.toggle("hidden", activeModule !== "vcp"); resetSplitScrollState(); market.classList.add("hidden");capital.classList.add("hidden");vcp.classList.add("hidden");signals.classList.add("hidden");backtest.classList.add("hidden"); placeholder.classList.add("hidden"); date.classList.add("hidden"); if (activeModule === "market") { market.classList.remove("hidden"); date.classList.remove("hidden"); return; } if (activeModule === "capital") { capital.classList.remove("hidden"); date.classList.remove("hidden"); return; } if (activeModule === "vcp") { vcp.classList.remove("hidden"); date.classList.remove("hidden"); return; } if(activeModule==="signals"){signals.classList.remove("hidden");date.classList.remove("hidden");return;} if(activeModule==="backtest"){backtest.classList.remove("hidden");date.classList.remove("hidden");return;} placeholder.innerHTML = `<p class="section-label">${MODULES[activeModule]}</p><h2>模块尚未发布展示数据</h2><p>后续该模块将通过 <code>dashboard/data/</code> 发布独立数据包，由本面板只读展示。</p>`; placeholder.classList.remove("hidden"); }
 
 function loadCapitalContext(date){return loadScriptContext("QUANT_DASHBOARD_CAPITAL_CONTEXTS",date,`data/${monthPath(date)}/capital_context_${date}.js`,`未找到 ${date} 的资金观测数据`);}
 async function loadCapital(date) {
@@ -707,22 +707,83 @@ function getVcpSortedRows(ctx) {
   }
   return ctx._sortedCandidates;
 }
+function matchesVcpSearch(row, query) {
+  const normalized = String(query || "").trim().toLowerCase();
+  if (!normalized) return true;
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  const name = String(row?.name || "").toLowerCase();
+  const compactName = name.replace(/\s+/g, "");
+  const code = String(row?.code || "").toLowerCase();
+  return tokens.every((token) => code.includes(token) || name.includes(token) || compactName.includes(token));
+}
+function syncVcpSearchUi() {
+  const box = $("vcp-nav-search"), input = $("vcp-search-input"), clearBtn = $("vcp-search-clear");
+  if (input && input.value !== vcpSearchQuery) input.value = vcpSearchQuery;
+  const hasRaw = Boolean(input ? input.value : vcpSearchQuery);
+  clearBtn?.classList.toggle("hidden", !hasRaw);
+  box?.classList.toggle("has-value", Boolean(vcpSearchQuery.trim()));
+}
+function applyVcpSearch(value) {
+  vcpSearchQuery = String(value ?? "");
+  syncVcpSearchUi();
+  if (activeModule === "vcp" && vcpContext) {
+    const listScroll = $("vcp-list-scroll");
+    if (listScroll) listScroll.scrollTop = 0;
+    renderVcp();
+  }
+}
+function initVcpSearch() {
+  const input = $("vcp-search-input"), clearBtn = $("vcp-search-clear");
+  if (!input) return;
+  input.addEventListener("compositionstart", () => { vcpSearchComposing = true; });
+  input.addEventListener("compositionend", () => {
+    vcpSearchComposing = false;
+    applyVcpSearch(input.value);
+  });
+  input.addEventListener("input", () => {
+    clearBtn?.classList.toggle("hidden", !input.value);
+    if (!vcpSearchComposing) applyVcpSearch(input.value);
+  });
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (input.value) {
+        ev.stopPropagation();
+        input.value = "";
+        applyVcpSearch("");
+      } else {
+        input.blur();
+      }
+    }
+  });
+  if (clearBtn) {
+    clearBtn.onclick = () => {
+      input.value = "";
+      applyVcpSearch("");
+      input.focus();
+    };
+  }
+  syncVcpSearchUi();
+}
 renderVcp = function () {
   const summary=vcpContext.summary||{},rows=getVcpSortedRows(vcpContext),status=summary.status_dist||{};
   const filters=[["PRE_BREAKOUT_ALL","全部"],["PRE_BREAKOUT_FOCUS","突破前跟踪"],["EARLY","早期"],["FORMING","形成中"],["MATURE","成熟"],["TRIGGERED","已触发"],["POST_BREAKOUT","突破后跟踪"],["TREND_REBUILD","趋势重建"],["RISK_BLOCKED","风险阻断"]];
-  const filtered=vcpFilter==="PRE_BREAKOUT_FOCUS"?rows.filter(row=>row.tracking_scope!=="POST_BREAKOUT"&&row.pre_breakout_focus===true):vcpFilter==="PRE_BREAKOUT_ALL"?rows.filter(row=>row.tracking_scope!=="POST_BREAKOUT"):vcpFilter==="TREND_REBUILD"?rows.filter(row=>row.tracking_scope!=="POST_BREAKOUT"&&row.model2_stage==="TREND_REBUILD"):vcpFilter==="POST_BREAKOUT"?rows.filter(row=>row.tracking_scope==="POST_BREAKOUT"):rows.filter(row=>row.tracking_scope!=="POST_BREAKOUT"&&row.bloom_status===vcpFilter);
+  const tabFiltered=vcpFilter==="PRE_BREAKOUT_FOCUS"?rows.filter(row=>row.tracking_scope!=="POST_BREAKOUT"&&row.pre_breakout_focus===true):vcpFilter==="PRE_BREAKOUT_ALL"?rows.filter(row=>row.tracking_scope!=="POST_BREAKOUT"):vcpFilter==="TREND_REBUILD"?rows.filter(row=>row.tracking_scope!=="POST_BREAKOUT"&&row.model2_stage==="TREND_REBUILD"):vcpFilter==="POST_BREAKOUT"?rows.filter(row=>row.tracking_scope==="POST_BREAKOUT"):rows.filter(row=>row.tracking_scope!=="POST_BREAKOUT"&&row.bloom_status===vcpFilter);
+  const query=vcpSearchQuery.trim();
+  const filtered=query?tabFiltered.filter(row=>matchesVcpSearch(row,query)):tabFiltered;
   const postLabels={POST_BREAKOUT_HOT:{label:"强势",tone:"hot"},POST_BREAKOUT_RETEST:{label:"回踩",tone:"retest"},POST_BREAKOUT_CONSOLIDATING:{label:"整理",tone:"consolidating"},POST_BREAKOUT_FAILED:{label:"失败",tone:"failed"},POST_BREAKOUT_EXPIRED:{label:"到期",tone:"expired"}};
   const kpis=[["突破前跟踪",summary.pre_breakout_focus_total||0,"is-focus"],["突破前全部",summary.pre_breakout_total||0,""],["趋势重建",summary.trend_rebuild_total||0,""],["突破后跟踪",summary.post_breakout_total||0,""],["结构成熟",status.MATURE||0,""],["形成中",status.FORMING||0,""]];
   $("vcp-summary").innerHTML=kpis.map(([k,v,clsName])=>`<div class="${clsName}${Number(v)===0?" is-zero":""}"><span>${k}</span><b>${v}</b></div>`).join("");
   const filtersEl=$("vcp-filters");
   filtersEl.innerHTML=filters.map(([key,label])=>`<button class="${key===vcpFilter?"active":""}" data-filter="${key}">${label}</button>`).join("");
-  filtersEl.onclick=(ev)=>{const button=ev.target.closest("button[data-filter]");if(!button||button.dataset.filter===vcpFilter)return;vcpFilter=button.dataset.filter;renderVcp();};
+  filtersEl.onclick=(ev)=>{const button=ev.target.closest("button[data-filter]");if(!button||button.dataset.filter===vcpFilter)return;vcpFilter=button.dataset.filter;const listScroll=$("vcp-list-scroll");if(listScroll)listScroll.scrollTop=0;renderVcp();};
   const scopeTotal=vcpFilter==="POST_BREAKOUT"?(summary.post_breakout_total||0):vcpFilter==="TREND_REBUILD"?(summary.trend_rebuild_total||0):(summary.pre_breakout_total||0);
-  $("vcp-filter-note").innerHTML=`<b>${filtered.length}</b> / ${scopeTotal} 只`;
+  $("vcp-filter-note").innerHTML=query?`匹配 <b>${filtered.length}</b> / 当前组 ${tabFiltered.length} 只`:`<b>${filtered.length}</b> / ${scopeTotal} 只`;
+  const prevSelectedCode=vcpSelectedCode;
   if(!filtered.some(row=>row.code===vcpSelectedCode))vcpSelectedCode=filtered[0]?.code;
   const stageClass=(stage)=>{const s=String(stage||"").toUpperCase();return s.includes("TIGHT")?"stage-tight":s.includes("FORMING")?"stage-forming":s.includes("REBUILD")?"stage-rebuild":"stage-early";};
+  const emptyListText=query?`当前分组未匹配到“${esc(query)}”`:"该跟踪范围暂无标的";
   const tableEl=$("vcp-table");
-  tableEl.innerHTML=`<thead><tr><th class="vcp-col-symbol">标的</th><th class="vcp-col-stage">${vcpFilter==="POST_BREAKOUT"?"突破后状态":"结构"}</th><th class="vcp-col-status">生命周期</th><th class="vcp-col-sector">${vcpFilter==="POST_BREAKOUT"?"突破后日数":"板块"}</th><th class="vcp-col-score">${vcpFilter==="POST_BREAKOUT"?"突破时结构分":"结构分"}</th></tr></thead><tbody>${filtered.map(row=>{const post=postLabels[row.post_breakout_state];const rawScore=Number(row.tracking_scope==="POST_BREAKOUT"?row.structure_breakout_score:row.structure_score);const scoreCls=Number.isFinite(rawScore)?(rawScore>=75?"is-high":rawScore>=65?"is-mid":""):"";return `<tr class="vcp-table-row ${row.code===vcpSelectedCode?"selected":""}" data-code="${esc(row.code)}"><td class="vcp-col-symbol"><div class="vcp-symbol"><b>${esc(row.name)}</b><span class="vcp-list-note">${esc(row.code)}</span></div></td><td class="vcp-col-stage">${row.tracking_scope==="POST_BREAKOUT"?`<span class="post-breakout-pill post-${esc(post?.tone||"unknown")}">${esc(post?.label||row.post_breakout_state||"—")}</span>`:`<span class="vcp-stage-tag ${stageClass(row.model2_stage)}">${esc(row.model2_stage||"—")}</span>`}</td><td class="vcp-col-status">${row.tracking_scope==="POST_BREAKOUT"?esc(row.structure_breakout_date||"—"):vcpStatus(row.bloom_status)}</td><td class="vcp-col-sector">${row.tracking_scope==="POST_BREAKOUT"?(row.breakout_days==null||row.breakout_days===""?"—":`${esc(row.breakout_days)} 日`):esc(row.sw_l2_name||"—")}</td><td class="vcp-col-score ${scoreCls}">${vcpNumber(row.tracking_scope==="POST_BREAKOUT"?row.structure_breakout_score:row.structure_score,0)}</td></tr>`;}).join("")||"<tr><td colspan='5' class='muted'>该跟踪范围暂无标的</td></tr>"}</tbody>`;
+  tableEl.innerHTML=`<thead><tr><th class="vcp-col-symbol">标的</th><th class="vcp-col-stage">${vcpFilter==="POST_BREAKOUT"?"突破后状态":"结构"}</th><th class="vcp-col-status">生命周期</th><th class="vcp-col-sector">${vcpFilter==="POST_BREAKOUT"?"突破后日数":"板块"}</th><th class="vcp-col-score">${vcpFilter==="POST_BREAKOUT"?"突破时结构分":"结构分"}</th></tr></thead><tbody>${filtered.map(row=>{const post=postLabels[row.post_breakout_state];const rawScore=Number(row.tracking_scope==="POST_BREAKOUT"?row.structure_breakout_score:row.structure_score);const scoreCls=Number.isFinite(rawScore)?(rawScore>=75?"is-high":rawScore>=65?"is-mid":""):"";return `<tr class="vcp-table-row ${row.code===vcpSelectedCode?"selected":""}" data-code="${esc(row.code)}"><td class="vcp-col-symbol"><div class="vcp-symbol"><b>${esc(row.name)}</b><span class="vcp-list-note">${esc(row.code)}</span></div></td><td class="vcp-col-stage">${row.tracking_scope==="POST_BREAKOUT"?`<span class="post-breakout-pill post-${esc(post?.tone||"unknown")}">${esc(post?.label||row.post_breakout_state||"—")}</span>`:`<span class="vcp-stage-tag ${stageClass(row.model2_stage)}">${esc(row.model2_stage||"—")}</span>`}</td><td class="vcp-col-status">${row.tracking_scope==="POST_BREAKOUT"?esc(row.structure_breakout_date||"—"):vcpStatus(row.bloom_status)}</td><td class="vcp-col-sector">${row.tracking_scope==="POST_BREAKOUT"?(row.breakout_days==null||row.breakout_days===""?"—":`${esc(row.breakout_days)} 日`):esc(row.sw_l2_name||"—")}</td><td class="vcp-col-score ${scoreCls}">${vcpNumber(row.tracking_scope==="POST_BREAKOUT"?row.structure_breakout_score:row.structure_score,0)}</td></tr>`;}).join("")||`<tr><td colspan='5' class='muted'>${emptyListText}</td></tr>`}</tbody>`;
   tableEl.onclick=(ev)=>{
     const tr=ev.target.closest("tbody tr[data-code]");
     if(!tr||tr.dataset.code===vcpSelectedCode)return;
@@ -734,8 +795,13 @@ renderVcp = function () {
     renderVcpDetail(vcpContext._candidateByCode?.get(vcpSelectedCode));
   };
   const vcpDetailEl=$("vcp-detail");
-  if(vcpDetailEl)vcpDetailEl.scrollTop=0;
-  renderVcpDetail(vcpContext._candidateByCode?.get(vcpSelectedCode));
+  if(vcpDetailEl&&prevSelectedCode!==vcpSelectedCode)vcpDetailEl.scrollTop=0;
+  const selectedRow=filtered.length?vcpContext._candidateByCode?.get(vcpSelectedCode):null;
+  if(!selectedRow&&query){
+    if(vcpDetailEl)vcpDetailEl.innerHTML=`<p class="muted">当前分组中未匹配到“${esc(query)}”，可清空筛选或切换上方分组。</p>`;
+  }else{
+    renderVcpDetail(selectedRow);
+  }
   $("vcp-meta").textContent = "";
 };
 
@@ -1163,7 +1229,7 @@ function renderSectors() {
 }
 function loadContext(date) { return loadScriptContext("QUANT_DASHBOARD_MARKET_CONTEXTS", date, `data/${monthPath(date)}/market_context_${date}.js`, `无法加载 ${date} 的市场数据`); }
 async function load(date){try{const loaded=await loadContext(date);if(activeModule!=="market"||$("date-select").value!==date)return;if(!loaded)throw new Error(`缺少 ${date} 的市场数据`);$("load-error").classList.add("hidden");if(context===loaded&&marketRenderedContext===loaded)return;context=loaded;renderState();renderDailyMainline();renderIndexes();renderSectors();marketRenderedContext=loaded;}catch(error){if(activeModule!=="market"||$("date-select").value!==date)return;marketRenderedContext=null;const n=$("load-error");n.textContent=error.message;n.classList.remove("hidden");}}
-function main(){const params=new URLSearchParams(window.location.search),urlMod=params.get("module"),urlDate=params.get("date");if(urlMod&&MODULES[urlMod])activeModule=urlMod;const data=window.QUANT_DASHBOARD_INDEX?.market;if(!data?.latest){const n=$("load-error");n.textContent="尚未生成市场展示数据，请先运行市场模块。";n.classList.remove("hidden");return;}const s=$("date-select");s.innerHTML=data.available.slice().sort().reverse().map((v)=>`<option value="${v}">${v}</option>`).join("");s.value=urlDate&&data.available.includes(urlDate)?urlDate:data.latest;s.onchange=()=>applyDate(s.value);$("date-prev").onclick=()=>stepDate(-1);$("date-next").onclick=()=>stepDate(1);$("date-picker-toggle").onclick=(ev)=>{ev.stopPropagation();const panel=$("date-picker-panel"),hidden=panel.classList.toggle("hidden");$("date-picker-toggle").setAttribute("aria-expanded",String(!hidden));if(!hidden){calendarMonth=`20${s.value.slice(0,4)}`;renderCalendar();}};document.addEventListener("click",(ev)=>{const copyBtn=ev.target.closest?.(".detail-code-copy[data-copy-code]");if(copyBtn){ev.stopPropagation();triggerCodeCopy(copyBtn);return;}const ctrl=$("date-control");if(ctrl&&!ctrl.contains(ev.target))closeDatePicker();});document.addEventListener("keydown",(ev)=>{if(ev.key==="Escape")closeDatePicker({ restoreFocus: true });});$("state-help-toggle").onclick=()=>{const rules=$("state-rules"), open=rules.classList.toggle("hidden"); $("state-help-toggle").setAttribute("aria-expanded", String(!open));};initSplitPaneScrollDocking();renderCalendar();applyDate(s.value);renderModuleNav();renderModule();}main();
+function main(){const params=new URLSearchParams(window.location.search),urlMod=params.get("module"),urlDate=params.get("date");if(urlMod&&MODULES[urlMod])activeModule=urlMod;const data=window.QUANT_DASHBOARD_INDEX?.market;if(!data?.latest){const n=$("load-error");n.textContent="尚未生成市场展示数据，请先运行市场模块。";n.classList.remove("hidden");return;}const s=$("date-select");s.innerHTML=data.available.slice().sort().reverse().map((v)=>`<option value="${v}">${v}</option>`).join("");s.value=urlDate&&data.available.includes(urlDate)?urlDate:data.latest;s.onchange=()=>applyDate(s.value);$("date-prev").onclick=()=>stepDate(-1);$("date-next").onclick=()=>stepDate(1);$("date-picker-toggle").onclick=(ev)=>{ev.stopPropagation();const panel=$("date-picker-panel"),hidden=panel.classList.toggle("hidden");$("date-picker-toggle").setAttribute("aria-expanded",String(!hidden));if(!hidden){calendarMonth=`20${s.value.slice(0,4)}`;renderCalendar();}};document.addEventListener("click",(ev)=>{const copyBtn=ev.target.closest?.(".detail-code-copy[data-copy-code]");if(copyBtn){ev.stopPropagation();triggerCodeCopy(copyBtn);return;}const ctrl=$("date-control");if(ctrl&&!ctrl.contains(ev.target))closeDatePicker();});document.addEventListener("keydown",(ev)=>{if(ev.key==="Escape")closeDatePicker({ restoreFocus: true });});$("state-help-toggle").onclick=()=>{const rules=$("state-rules"), open=rules.classList.toggle("hidden"); $("state-help-toggle").setAttribute("aria-expanded", String(!open));};initSplitPaneScrollDocking();initVcpSearch();renderCalendar();applyDate(s.value);renderModuleNav();renderModule();}main();
 
 function signalTypeLabel(value) {
   return {
@@ -1793,6 +1859,7 @@ renderModule = function () {
   resetSplitScrollState();
   setModuleDates("valuation");
   ["market-content", "capital-content", "vcp-content", "signals-content", "backtest-content", "module-placeholder"].forEach((id) => $(id).classList.add("hidden"));
+  $("vcp-nav-search")?.classList.add("hidden");
   $("valuation-content").classList.remove("hidden"); $("date-control").classList.remove("hidden");
   $("date-control").classList.add("hidden");
   loadValuation(window.QUANT_DASHBOARD_INDEX?.valuation?.latest);

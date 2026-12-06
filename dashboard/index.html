@@ -9,7 +9,14 @@
 <body>
   <main class="shell">
     <header class="page-header"><div><h1 class="brand-title">Huaxin Quant</h1><p class="brand-caption">花心量化实验室</p></div><div class="header-meta"><div id="date-control" class="date-picker"><span class="date-picker-label">报告日期</span><div class="date-control-group"><button id="date-prev" class="date-step-btn" type="button" title="上一交易日" aria-label="上一交易日">‹</button><button id="date-picker-toggle" class="date-toggle-btn" type="button" aria-expanded="false" aria-haspopup="dialog"></button><button id="date-next" class="date-step-btn" type="button" title="下一交易日" aria-label="下一交易日">›</button></div><select id="date-select" class="hidden" aria-label="报告日期"></select><div id="date-picker-panel" class="date-picker-panel hidden" role="dialog" aria-label="选择报告日期"></div></div><p id="data-status" class="data-status">—</p></div></header>
-    <nav id="module-nav" class="module-nav" aria-label="分析模块"></nav>
+    <div id="module-bar" class="module-bar">
+      <nav id="module-nav" class="module-nav" aria-label="分析模块"></nav>
+      <div id="vcp-nav-search" class="vcp-nav-search hidden" role="search">
+        <svg class="vcp-search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.35"/><path d="M10.4 10.4 13.7 13.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+        <input id="vcp-search-input" class="vcp-search-input" type="text" inputmode="search" autocomplete="off" spellcheck="false" placeholder="筛选名称 / 代码" aria-label="在当前 VCP 列表中按股票名称或代码筛选">
+        <button id="vcp-search-clear" class="vcp-search-clear hidden" type="button" title="清空筛选" aria-label="清空筛选">×</button>
+      </div>
+    </div>
     <p id="load-error" class="notice hidden"></p>
     <section id="module-placeholder" class="panel placeholder hidden"></section>
     <div id="capital-content" class="hidden">

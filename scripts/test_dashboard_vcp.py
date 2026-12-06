@@ -333,6 +333,22 @@ class DashboardVcpIndustryContextTests(unittest.TestCase):
         self.assertIn("max-height:min(1236px,calc(100dvh - 24px))", css)
         self.assertIn("#vcp-table tbody tr{height:60px}", css)
 
+    def test_vcp_page_has_sticky_nav_search_for_name_and_code(self):
+        dashboard = Path(__file__).resolve().parents[1] / "dashboard"
+        app = (dashboard / "app.js").read_text(encoding="utf-8")
+        page = (dashboard / "index.html").read_text(encoding="utf-8")
+        theme_css = (dashboard / "terminal-theme.css").read_text(encoding="utf-8")
+
+        self.assertIn('id="module-bar"', page)
+        self.assertIn('id="vcp-nav-search"', page)
+        self.assertIn('id="vcp-search-input"', page)
+        self.assertIn('id="vcp-search-clear"', page)
+        self.assertIn("function matchesVcpSearch(row, query)", app)
+        self.assertIn("function initVcpSearch()", app)
+        self.assertIn('vcpSearch?.classList.toggle("hidden", activeModule !== "vcp")', app)
+        self.assertIn(".module-bar {", theme_css)
+        self.assertIn(".vcp-nav-search {", theme_css)
+
     def test_same_day_market_csv_enriches_historical_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
