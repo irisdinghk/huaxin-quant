@@ -15,8 +15,14 @@ __pycache__/
 
 # Local environments
 .env
+.env.*                        # 本地备份 .env.bak-* 含密钥，绝不入库
 .venv/
 venv/
+
+# Runtime logs / Task Scheduler XML exports / editor backup files
+logs/
+*.bak-*
+*.orig
 
 # Runtime outputs kept in quant_lab, not in this source repo
 cache/
