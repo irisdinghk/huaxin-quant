@@ -1573,7 +1573,8 @@ def build_signal_plan(
     results = quant_payload.get("results", []) or []
     run_date = str((quant_payload.get("meta") or {}).get("run_date") or iso_from_yy(date_yy))
     if pt:
-        pt.step_start("signal_plan", total=len(results), current_stage="信号与窗口追踪")
+        pt.step_start("signal_plan")
+        pt.step_update("signal_plan", total=len(results), current_stage="信号与窗口追踪")
 
     eligible_rows = []
     excluded = []
@@ -1706,10 +1707,11 @@ def build_signal_plan(
     }
 
     if pt:
-        pt.step_done(
+        pt.step_update(
             "signal_plan",
             summary=f"蓄力{summary['accumulation_total']} / 突破{summary['breakout_total']} / 回踩{summary['retest_total']}",
         )
+        pt.step_done("signal_plan")
     return payload
 
 
