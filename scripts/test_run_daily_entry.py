@@ -112,6 +112,9 @@ class EntryTests(unittest.TestCase):
             (screen / "pool" / "pool_261113.csv").write_text("code\n000001\n000002\n000003\n", encoding="utf-8")
             commands = []
 
+            def build_merged_pool(self_runner):
+                return 3
+
             def run(runner, arguments, **kwargs):
                 commands.append(arguments)
                 if arguments[-1] == "restore" and scenario == "restore_failed":
@@ -122,7 +125,7 @@ class EntryTests(unittest.TestCase):
                     if scenario == "interrupted":
                         raise KeyboardInterrupt()
 
-            with patch.object(entry, "ROOT", root), patch.object(entry, "SCREEN", screen), patch.object(entry, "resolve_target", return_value=date(2026, 11, 13)), patch.object(entry.subprocess, "run") as direct, patch.object(entry.Runner, "run", new=run), patch.object(entry.Runner, "backup_day_files"), patch.object(entry.Runner, "verify", return_value="done"), patch.object(entry.Runner, "notify_failure"):
+            with patch.object(entry, "ROOT", root), patch.object(entry, "SCREEN", screen), patch.object(entry, "resolve_target", return_value=date(2026, 11, 13)), patch.object(entry.subprocess, "run") as direct, patch.object(entry.Runner, "run", new=run), patch.object(entry.Runner, "backup_day_files"), patch.object(entry.Runner, "verify", return_value="done"), patch.object(entry.Runner, "notify_failure"), patch.object(entry.Runner, "build_merged_pool", return_value=3):
                 if scenario == "done":
                     self.assertEqual(entry.main(["--date", "261113"]), 0)
                 else:

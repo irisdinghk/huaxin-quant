@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.io_utils import FileLock, LockBusyError, atomic_write_json
 
 SCREEN = ROOT.parent / "1_选股系统" / "2_前端筛选"
+FIVE_POOL = SCREEN / "前端筛选_五池选股"  # 五池合并（池1 前端 + 池2 华信 + 池3/4/5 通达信公式）
 TDX = Path(os.environ.get("TDX_DIR", "C:/Program Files/new_tdx")) / "vipdoc"
 SHANGHAI = timezone(timedelta(hours=8))
 MARKER = "完整性核验通过"
@@ -221,6 +222,38 @@ $icon.Dispose()
                 path = _day_path(code)
                 self.copy(path, Path("vipdoc") / path.parent.parent.name / "lday" / path.name)
 
+    def build_merged_pool(self):
+        """五池流水线：池1(已算) + 池2 华信现跑 + 池3/4/5 Python 现算 → 合并池。
+
+        合并池写到 pool/pool_YYMMDD.csv，供 daily.py 的 quant 消费。
+        返回合并池行数（validate_pool 门禁后）。
+        """
+        pool = SCREEN / "pool" / f"pool_{self.yy}.csv"
+        if not pool.exists():
+            self.run([sys.executable, "01-screen1.py", "--as-of", self.yy, "--output", str(pool)],
+                     cwd=SCREEN)
+        self.update(stage="pool2")
+        self.run([sys.executable, "scripts/run_pool.py",
+                  "--date", self.target.strftime("%Y-%m-%d"), "--force-refresh"])
+        self.update(stage="pool345")
+        merged = ROOT / "pool" / f"pool_{self.yy}.csv"
+        self.run([sys.executable, str(FIVE_POOL / "run_pools.py"),
+                  "--date", self.target.strftime("%Y-%m-%d"), "--auto",
+                  "--merged-out", str(merged)], cwd=FIVE_POOL)
+        return self.validate_merged(merged, self.target)
+
+    @staticmethod
+    def validate_merged(path, target):
+        """合并池门禁：代码有效不重复 + 历史中位数门禁（复用 validate_pool）+ 交易日期核对。"""
+        count = validate_pool(path, target)
+        expected = path.stem.removeprefix("pool_")
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                stamp = row.get("交易日期")
+                if stamp and parse_date(stamp).strftime("%y%m%d") != expected:
+                    raise ValueError(f"合并池内容日期与目标日不一致：{stamp}")
+        return count
+
     def run(self, arguments, *, cwd=ROOT, daily=False):
         self.log("执行：" + subprocess.list2cmdline([str(arg) for arg in arguments]))
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", PYTHONUTF8="1")
@@ -308,13 +341,8 @@ def main(argv=None):
             runner.update(stage="sync")
             runner.backup_day_files()
             runner.run([sys.executable, "scripts/sync_tdx_day.py", "--date", target.strftime("%Y%m%d")])
-            pool = SCREEN / "pool" / f"pool_{runner.yy}.csv"
-            runner.update(stage="screen")
-            if not pool.exists():
-                runner.run([sys.executable, "01-screen1.py", "--as-of", runner.yy, "--output", str(pool)], cwd=SCREEN)
-            count = validate_pool(pool, target)
-            (ROOT / "pool").mkdir(exist_ok=True)
-            shutil.copy2(pool, ROOT / "pool" / pool.name)
+            runner.update(stage="pools")
+            count = runner.build_merged_pool()
             runner.update(stage="corporate_actions", pool_rows=count)
             runner.run([sys.executable, "scripts/refresh_corporate_actions.py", "--all-market", "--date", str(target)])
             runner.update(stage="daily", daily_started_at=datetime.now().isoformat())
